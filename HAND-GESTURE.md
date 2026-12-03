@@ -1019,3 +1019,343 @@ if (gesture === "fist") this.hold.fist = 0;    // ← 元凶
 
 > 踩坑记录：第一次验证纯净模式时脚本往 `document` 和 `document.body` 各 dispatch 了一次 `keydown`（都带 `bubbles: true`），事件冒泡到 `window` 触发两次 `toggleHud()`，翻转两下等于没按，差点误判成「`hud-layer` 没生效」。用 `dispatchEvent` 模拟键盘时，**一次 dispatch 就够，冒泡会自己找到监听器**；连发两次反而是相互抵消。
 
+---
+
+## 15.7 手感调优与握拳 / 捏取隔离（2026-12-03）
+
+上线实测暴露出四个手感问题，逐一处理。
+
+### 15.7.1 自转速度减半再减半
+
+树自转由 `treeRot = t * (lit ? 0.24 : 0.09)` 驱动（光点挂饰层用同一个系数，否则会与树体错位）。0.24 rad/s 意味着约 26 秒转一圈，光点刚稳定停在视野里就被转走，鼠标要不停追。
+
+| 状态 | 改前 | 改后 | 一圈耗时 |
+|---|---|---|---|
+| 已点亮 | 0.24 rad/s | 0.115 rad/s | ≈ 55 s |
+| 未点亮 | 0.09 rad/s | 0.045 rad/s | ≈ 140 s |
+
+两张动效是分层的：`scatterVal`、粒子扩散、星爆都不受影响，只有整体方位角变慢。
+
+### 15.7.2 手势推拉变慢
+
+手势模式下前推 / 后拉直接写 `camTargetDist`，`distGain` 决定「指尖移动多少像素 → 镜头走多远」。
+
+| 参数 | 改前 | 改后 | 效果 |
+|---|---|---|---|
+| `distGain` | 9.0 | 2.6 | 同样的前推距离，镜头位移降到 29%，不再一推就顶到 9.8 的近景下限 |
+| `pushSpeed` | 0.25 | 0.42 | 持续前推的积分速度提上来，慢增益下仍能在两秒内推到位 |
+
+一快一慢是配对的：单降低 `distGain` 会让「推到底」变得很费劲，所以同时提高积分速度。
+
+### 15.7.3 握拳不再被误判成捏取
+
+握拳时四指收拢，拇指尖到食指尖的距离本来就小，实测 `dist(4,8)/palmScale = 0.327` —— 低于捏取阈值 0.46，于是「握拳星爆」和「捏取开盒」同时成立，星爆刚起就被开盒弹窗打断。
+
+修法不是调阈值（0.327 与真实捏取的 0.132 之间还有很大空间，但再低的阈值会牺牲真捏取的识别率），而是加一道**食指是否前伸**的闸：
+
+```js
+// 食指 tip 到 PIP 的距离 / palmScale，配合方向点积排除「指向镜头」
+static indexExtended(lm, AR) { ... }
+
+const indexUp = GestureClassifier.indexExtended(lm, GestureClassifier.AR);
+const pinchNow = indexUp && pinchRatio < CONFIG.pinchEnter;
+```
+
+握拳时食指也收在掌心，`indexUp` 为假，捏取判定天然不成立。滞回带宽同时从 0.24 拉到 0.32（`pinchEnter 0.46` / `pinchExit 0.78`），避免手在半捏状态抖出连发。
+
+另加 `pinchGuardMs = 420`：捏取成立后的 420 ms 内不累加握拳 / 剪刀手的 hold 计数，防止「捏完松手顺带甩出星爆」。
+
+### 15.7.4 捏取命中率
+
+指尖定位精度比鼠标差一个量级，检测只有 12–15 Hz，光点本身在缓慢移动，实测命中半径只有 22–43 px，捏十次miss八次。
+
+- `pickGift(x, y, pad)` 支持命中区外扩；`triggerAt(x, y, source)` 里手势 `pad = 58`，鼠标 `pad = 0` —— 鼠标精准，不需要宽容；手势需要。
+- 捏取边沿改用 `cur.tx / cur.ty`（目标点）判定，而不是 `cur.x / cur.y`（rAF 插值中的当前位置）。插值系数 `1 - exp(-dt*13)` 在 15 Hz 数据下滞后约 70 ms，指尖停住时插值点还在路上，用当前位置判定会稳定偏后小半个光点。
+
+### 15.7.5 实测（mock 摄像头 + 合成手势照片，1908×944）
+
+| 手势图 | mask / ratio | 结果 |
+|---|---|---|
+| 张开手掌 | `11111`，pinchRatio 1.023 | `ignite` 1 次、`launchGrandSalvo` 0 次、`pinching: false` |
+| 握拳 | `00000`，pinchRatio 0.327 | `scatterMode: true`、`scatterVal: 1`、`toggleScatter` 1 次（保持 9 s 只触发一次）、**`pinching: false`（修前为 true）** |
+| 捏取 | `00000`，pinchRatio 0.132 | **`pinching: true`**、`ignite` / `scatter` 均 0 次（捏取不再误触星爆） |
+
+三轮均 0 console 错误。遗留：真实手指在光点上捏取 → 弹窗的端到端仍需人工确认（合成指针注入受私有状态 `wasPinching` 干扰，自动化结论不可靠）。
+
+## 16. 捏取闭环、关窗回弹与手势测试台
+
+本章记录 2026-12-03 的第二轮迭代：把「捏合」从一个单向的开门动作补成可逆的开关，给关窗补上可见的光点反馈，并把手势判定过程单独做成一个可以贴着脸调试的页面。
+
+### 16.1 问题：弹窗开着时，捏合被当成已消费
+
+改造前只有一行判定：
+
+```js
+if (pinch && !wasPinching && !modalEl.classList.contains("open")) triggerAt(cur.tx, cur.ty, "gesture");
+```
+
+`&& !modalEl.classList.contains("open")` 这个条件在弹窗打开后把整个分支短路掉，于是：
+
+- 弹窗只能靠鼠标点关闭按钮或 `Esc` 关闭，手势链路断在最后一步；
+- `wasPinching` 仍在每帧更新，用户松手再捏，边沿虽然成立，却什么也不做 —— 从交互上看就是"手势失灵了"。
+
+目标因此变成：**同一个捏合动作覆盖开与关**，同时不能因为动画窗口期内的重复捏合打出"连开连关"。这是 16.2 状态机存在的原因。
+
+### 16.2 捏取状态机
+
+| 变量 | 取值 | 作用 |
+|---|---|---|
+| `PINCH_DEBOUNCE_MS` | `260` | 两次被消费的捏合之间的最小间隔 |
+| `pinchEdgeAt` | 时间戳 | 上一次消费的时刻 |
+| `openInFlight` | bool | `openGift` 的开盒动画窗口（620 ms） |
+| `modalEntering` | bool | `showModal` 之后卡片入场窗口（620 ms，含 560 ms 动画 + 余量） |
+| `modalClosing` | bool | `closeModal` 的 330 ms 收缩窗口 |
+| `lastPinchAction` | `idle` / `open` / `open:miss` / `close` / `drop:busy` / `drop:debounce` | 最近一次捏合落到了哪条分支，测试台与自动化都读它 |
+
+判定顺序（顺序本身就是设计）：
+
+1. `pinch && !wasPinching` —— 只认上升沿；
+2. `openInFlight || modalClosing || modalEntering` —— 有动画在跑，记 `drop:busy` 后**直接丢弃**；
+3. `now - pinchEdgeAt < 260` —— 去抖，记 `drop:debounce`；
+4. 弹窗开着 → `closeModal("gesture")`，记 `close`；
+5. 弹窗关着 → `triggerAt(cur.tx, cur.ty, "gesture")`，命中记 `open`，未命中记 `open:miss`。
+
+两个刻意的选择：
+
+- **busy 优先于排队**。动画期内的捏合被丢掉而不是缓存下来补发 —— 若排队，关窗 330 ms 结束后会立刻执行缓存的那次"开"，用户看到的是光点闪一下又弹窗回来，比丢掉更糟。
+- **去抖计时只在真正消费时刷新**。被 busy 丢掉的那次不更新 `pinchEdgeAt`，否则动画刚结束时的第一次捏合会被自己的丢弃记录挡掉。
+
+另一半是 `wasPinching = pinch` 仍然在末尾无条件更新：下降沿不产生动作，只负责重新武装。
+
+### 16.3 关窗回弹与 `opened` 亮度
+
+关窗反馈由两部分叠加：常驻的 `opened` 亮度上调，和一次性 480 ms 回弹。
+
+| 项目 | 原值 | 现值 | 理由 |
+|---|---|---|---|
+| `.gift.opened .gift-core` | `filter: saturate(.42) brightness(.72)` | `saturate(.52) brightness(.82)` | 已开的光点此前暗到"关机"的程度，看不出是"已开启"还是"不存在" |
+| `.gift.opened .gift-halo` | `filter: brightness(.5) saturate(.45) blur(7px)` | `brightness(.62) saturate(.55) blur(7px)` | 同上，光晕比核心多提一档，保证远看仍有余晖 |
+| `.gift.opened .gift-spark` | `opacity: .16` | `.20` | 兜底值；实际上被 `gift-twinkle` 关键帧（.26 → .60 → .26）完全覆盖，不产生视觉差异 |
+| `.gift.resettle .gift-halo` | — | `gift-resettle-halo 480ms`：`scale 1 → 1.52 → 1`，`opacity .55 → .95 → .55`，峰值在 32%（154 ms） | 关窗后告诉用户"就是这一颗"，比全局提亮更省 |
+| `.gift.resettle .gift-core` | — | `gift-resettle-core 480ms`：`scale 1 → 1.42 → 1`，峰值在 36%（173 ms） | 核心略晚于光晕到顶，回弹有层次 |
+
+两个实现约束：
+
+- **只动 `transform` / `opacity`**。`filter` 已经被 `.opened` 的亮度档占着，回弹动画若也写 `filter`，会因为动画优先级更高而把亮度档顶掉，回弹结束后再 snap 回来，肉眼可见地"闪一下"。分开写各管一维，互不覆盖。
+- **末帧与呼吸动画的 0% 完全对齐**（`scale(1)` / `opacity: .55`），所以 480 ms 结束时移除 `resettle` class 不会跳帧 —— 呼吸动画一直在底下跑，只是被回弹短暂压住。
+
+回退带（"稍明显一点"的上下限，超出就往回调）：
+
+| 位置 | 当前 | 可接受区间 |
+|---|---|---|
+| core brightness | .82 | .78 – .86 |
+| halo brightness | .62 | .58 – .66 |
+| spark opacity | .20 | .18 – .22 |
+| 回弹峰值 halo scale | 1.52 | 1.45 – 1.70 |
+| 回弹峰值 core scale | 1.42 | 1.34 – 1.50 |
+
+一句话风格说明：**已开启的光点是"熄了一半的蜡烛"，不是"灭掉的蜡烛"** —— 保留暖色倾向和模糊半径，只降亮度与饱和，绝不换成冷色或加描边。
+
+### 16.4 手势测试台 `gesture-lab.html`
+
+主页里手势是一整套黑盒：模型、判定、去抖、副作用全在同一个动画帧回调里，出现"手比划了但没反应"时无法判断是识别不到、判据不过、还是去抖吃掉。测试台把前半段单独拆出来，并且**与主页吃同一份参数**。
+
+访问 `http://127.0.0.1:8899/gesture-lab.html`（需要先起静态服务），三种输入：
+
+| 输入 | 用法 |
+|---|---|
+| 摄像头 | 点右上「开启摄像头」 |
+| 拖拽 / `Ctrl+V` | 拖入图片或直接粘贴截图 |
+| URL | `?img=./.tmp-pinch.png`，自动化与复现都用这条 |
+
+页面结构：
+
+| 区域 | 内容 |
+|---|---|
+| 左 | 原始画面 `<video>`，`transform: scaleX(-1)` 镜像，背景网格（画面按 contain 缩放，黑边也是信息） |
+| 右 | 21 点 / 22 边骨架画布，指尖青绿、关节点白、每点带编号，拇指尖 4 ↔ 食指尖 8 一条虚线，即捏合判据的两端 |
+| 下 | 判定读数：手势名、5 位 mask 芯片（拇/食/中/无名/小指）、pinch 比值 + 阈值刻度条、`indexUp`、`d(4,8)`、`palmScale`、`d(4,17)/palmScale`、`pinching`、置信度、手性、检测 fps |
+| 旁 | 捏合闭环推演：与主页同规则（260 ms 去抖、620 / 330 忙碌窗口、只消费上升沿），计数「开 / 关」严格交替，可「重置」或「重放这次捏合」 |
+| 底 | 参数对照表：启动时 `fetch('./index.html')` 用正则抓 `pinchEnter` / `pinchExit` / `pinchGuardMs` / `distGain` / `pushSpeed` 五个常量逐项比对，顶部 chip 显示「参数一致」或「N 项漂移」 |
+
+统一管线与主页一致：两种输入都先画进 `640×360` 的 `work` 画布，再 `landmarker.detect(work)`。适配必须用 **contain**（`Math.min`）—— 初版用了 cover，竖幅手型照片被横向裁掉手指，模型直接检测不到手，读数为空，白排查了半小时。
+
+骨架坐标不做 `scaleX(-1)`，而是逐点 `mx = (1 - p.x) * W`：这样骨架与镜像画面重合，而画在画布上的编号文字仍然正读。
+
+### 16.5 自测清单（真机）
+
+| 步骤 | 期望 |
+|---|---|
+| 捏合 → 松手 → 再捏合 | 第一次开窗、第二次关窗；关窗后该光点有一次 480 ms 回弹 |
+| 连续快速捏合三下（间隔 < 260 ms） | 只消费第一下，读数出现 `drop:debounce` |
+| 开窗瞬间（< 620 ms）再捏合 | 不动，读数 `drop:busy`；窗口结束后下一次捏合正常关窗 |
+| 关窗动画中（< 330 ms）再捏合 | 不动，读数 `drop:busy`，不会出现"开了又关"的抖动 |
+| 手指在光点上捏合 | 开的是**光标下方**那颗（`pad = 58` 外扩），而不是最近的那颗 |
+| 手指停在空白处捏合 | `open:miss`，无弹窗 |
+| `Esc` / 鼠标关窗 | 同样触发回弹，`lastPinchAction` 保持上一次值 |
+| 测试台：张开手掌 / 握拳 / 捏取 | mask `11111` / `00000` / `01110`，`indexUp` true / false / true，`pinching` false / false / true |
+| 测试台：骨架与手型 | 指尖落在真实指尖上，偏差 < 4 px（画布 2× DPR 下） |
+| 测试台：参数 chip | 「参数一致」；改主页任一常量后刷新应报漂移 |
+
+## 17. 真机捏取与 `open_palm` 的碰撞（2026-12-03 二次修）
+
+### 17.1 现象
+
+真机做捏取动作，测试台读数：`pinching true`、`pinchRatio 0.163`、`indexUp true`、**`mask 11111`**。测试台大字显示「捏取」，看起来一切正常。但主页面在这一帧会**同时**报 `open_palm`。
+
+### 17.2 根因
+
+主页面 `classify()` 的张开手掌分支只看四指掩码：
+
+```js
+if (four === "1111") gesture = "open_palm";
+```
+
+真机捏取时食指弯成 C 形去够拇指，**指尖离掌心仍然远**：`indexExtended()` 判据是 `tip→PIP 距离比 + 方向点积`，只对「蜷进掌心」敏感，对「弯成钩」不敏感，于是 `indexUp` 为 true；四指判定同理，`four` 拿到 `"1111"`。两条链路于是重叠：
+
+| 链路 | 结果 |
+|---|---|
+| `four === "1111"` | `gesture = "open_palm"` → `bind()` 里 `engine.ignited ? launchGrandSalvo() : ignite()` |
+| `pinching` | 礼盒层开窗 |
+
+一次捏取 = 开一个弹窗 + 放一轮齐射（或首次点亮整棵树）。而且 `open_palm` 会占用 1200 ms 冷却与 latch，紧跟着的真张手会被吃掉。
+
+合成手套图测不出这个问题：那张图 `mask` 是 `01110`，`four === "1110"` 不等于 `"1111"`，永远走不到这一支。
+
+### 17.3 修法：用 `pinchExit` 当第二道门槛
+
+```js
+if (four === "1111" && pinchRatio > CONFIG.pinchExit) gesture = "open_palm";
+```
+
+| 判据 | 量纲 | 真张手 | 真机捏取 | 余量 |
+|---|---|---|---|---|
+| `pinchRatio = d(4,8) / palmScale` | 无量纲 | 1.016 / 1.019 | 0.163 / 0.206 | 4–6 倍 |
+
+不用 `pinchGuard`（420 ms 余温）是因为它会把「捏完立刻张手」这半秒吞掉；`pinchRatio` 是瞬时量，没有这个副作用。
+
+### 17.4 A/B 实测（同一张真机捏取截图做 fixture）
+
+裁自用户真机截图（`PixPin_2026-12-03_13-47-58.png` 的摄像头画面区，再紧裁到手腕），mock 成 `getUserMedia` 的流喂给真实页面：
+
+| 组 | 页面 | 输入 | `mask` | `pinchRatio` | `pinching` | `ignite` | `launchGrandSalvo` | 弹窗 |
+|---|---|---|---|---|---|---|---|---|
+| A | 旧逻辑 | 真机捏取 | 01111 | 0.163–0.206 | true | **1** | 0 | `open:miss` |
+| B | 新逻辑 | 真机捏取 | 01111 | 0.204–0.206 | true | **0** | 0 | `open:miss` |
+| C | 新逻辑 | 张开手掌 | 11111 | 1.016–1.019 | false | 1 | 0 | `idle` |
+
+A 组那一次 `ignite` 就是「捏一下把树点亮了」的证据；C 组证明真张手仍然能触发，说明门槛没有误伤。
+
+### 17.5 测试台同步
+
+`gesture-lab.html` 用同一条件，并把结果标在 `判定 pinching` 那一行的右侧：
+
+```
+判定 pinching        true  [open_palm 已抑制]
+```
+
+一开始挂在 `mask` 那行后面，但左栏只有约 150 px，`mask 01111 · 四指 1111 · 拇指不计入判定` 本来就要折成两行，再追加就变三行，反而看不清。挪到表格行右侧后一行搞定。这样在测试台上就能看出「这一帧主页面不会当成张开手掌」，不用回主页面猜。
+
+### 17.6 一条读数解读的注意事项
+
+`mask` 显示 `11111` **不代表手是张开的**。四指判定只对「蜷到掌心」敏感，捏取时食指弯成钩、指尖仍在远端，照样记 1。判断捏取只看 `pinchRatio`，`mask` 只能当辅助信息。这也是为什么首页面的 `open_palm` 需要 `pinchRatio` 一起把关。
+
+## 18. 真机握拳被判成捏取：改用 curlShape 的 curlAvg / asym 分离（2026-12-03 第三轮修复）
+
+### 18.1 现象
+
+真机握拳截图，调试台读数：`mask 01111`、`pinching true`、`pinchRatio 0.186`、`indexUp true`、`thumbRatio 0.932`、`palmScale 0.3578`。星爆永远不出——手势层只报捏取。
+
+### 18.2 根因：`mask` 在三条路径上互相矛盾
+
+把三张手型图分别喂给 HandLandmarker（IMAGE 静态图、VIDEO 序列、真机截图），同一只手给出的四指掩码完全不同：
+
+| 输入 | 握拳 mask | 捏取 mask | 张开手掌 mask |
+|---|---|---|---|
+| 真机截图（1920×1080 画面裁剪） | `01111` | `11111` | `11111` |
+| 合成/裁剪 fixture（IMAGE 模式） | `00000` | `10000` | `10000` |
+| VIDEO 模式（640×480 画布） | `10000` | `10000` | `10000` |
+
+`fingersUp()` 判的是「tip→PIP 距离 > 1.05 倍 + 方向点积 > 0」，指尖只要没真正卷回掌心它就报 1。真机握拳时手指是**半握**（指尖压在掌根上、PIP 仍朝前），于是四指全报 1，`four === "1111"` 命中张开手掌分支；同时 `pinchRatio 0.186 < pinchEnter 0.46`，捏取分支也命中。两条路一起亮，`pinchGuard` 又把 `hold.fist` 冻住，握拳计数永远是 0。
+
+结论：**四指掩码不能当判据，只能当辅助信息**。真机、静态图、视频三条路径的 mask 互相矛盾，任何基于 `four === "...."` 的严格相等都会在某一台上永久失效。
+
+### 18.3 新判据：四指蜷曲度和食指凸出度
+
+```js
+/* 三维距离：z 与 y 同为「掌心宽」量纲，x 先乘 AR 校正 16:9 的横向压缩 */
+static dist3(a, b) {
+  return Math.hypot((a.x - b.x) * GestureClassifier.AR, a.y - b.y, (a.z - b.z) * GestureClassifier.AR);
+}
+
+/* 四指蜷曲度：指尖到掌心根（lm[9]）的距离 / 掌心宽 */
+static curlShape(lm, palmScale) {
+  const c = [8, 12, 16, 20].map((i) => GestureClassifier.dist3(lm[i], lm[9]) / palmScale);
+  const avg = (c[0] + c[1] + c[2] + c[3]) / 4;
+  const asym = c[0] - (c[1] + c[2] + c[3]) / 3;   // 食指比其他三指多伸出多少
+  return { c, avg, asym };
+}
+```
+
+- `curlAvg` 小 → 四指都收；大 → 四指张开。用来分「拳/捏」和「张手」。
+- `asym` ≈ 0 → 四指蜷得一样齐（拳）；`asym` 明显为正 → 只有食指伸出去（捏）。
+
+判定改成：
+
+```js
+const pinching = pinchRatio < CONFIG.pinchEnter && asym >= CONFIG.asymPinch;   // 不再看 indexUp
+const fistLike = curlAvg < CONFIG.curlFist && asym < CONFIG.asymFist;
+this.hold.fist = (fistLike && !pinchGuard) ? this.hold.fist + 1 : 0;
+if ((four === "1111" || curlAvg > CONFIG.curlOpen) && pinchRatio > CONFIG.pinchExit) gesture = "open_palm";
+```
+
+`publishPointer()` 里的指针捏合同步改成 `ratio < pinchEnter && asym >= asymPinch`，松开条件是 `ratio > pinchExit || asym < asymPinch * 0.6`。`indexExtended()` 保留但不再参与判定，只作为调试对照。
+
+### 18.4 参数与回退带
+
+| 参数 | 值 | 含义 | 建议回退区间 |
+|---|---|---|---|
+| `CONFIG.asymPinch` | 0.22 | 捏取的食指凸出下限 | 0.18–0.26 |
+| `CONFIG.asymFist` | 0.18 | 握拳的食指凸出上限 | 0.14–0.21 |
+| `CONFIG.curlFist` | 0.85 | 握拳的四指蜷曲上限 | 0.78–0.92 |
+| `CONFIG.curlOpen` | 0.95 | 张开手掌的四指蜷曲下限 | 0.90–1.05 |
+
+`asymFist < asymPinch` 之间留了 0.04 的死区，避免边界抖动时拳/捏同时成立。`curlFist 0.85` 与 `curlOpen 0.95` 之间同理。
+
+### 18.5 实测分离度（fixture 四例）
+
+| 输入 | `mask` | `curlAvg` | `asym` | `fistLike` | `pinching` | 结论 |
+|---|---|---|---|---|---|---|
+| 握拳紧裁（580×580） | 01111 | 0.575 | **+0.060** | true | false | ✓ 星爆 |
+| 握拳原裁（934×548，含键盘上的另一只手） | 01111 | 0.614 | **+0.081** | true | false | ✓ 星爆 |
+| 捏取紧裁（585×690） | 01111 | 0.587 | **+0.285** | false | true | ✓ 开盒 |
+| 张开手掌（1086×1448） | 11111 | 0.916 | −0.023 | false | false | ✓ 点亮 |
+
+**关键点：握拳和捏取的 `mask` 完全一样（都是 01111）、`curlAvg` 也几乎一样（0.575 vs 0.587），只有 `asym` 把它们分开（0.06 vs 0.285，比值 4.8 倍）。** 旧判据里握拳和捏取在真机上必然撞车，这是结构性缺陷，不是阈值没调好。
+
+### 18.6 mock 摄像头六轮回归
+
+用 canvas `captureStream(15)` 伪造摄像头，按 `张开手掌 2.6 s → 握拳 3.2 s → 捏取 2.6 s → 握拳 3.2 s → 无手` 的序列驱动真页面：
+
+| 阶段 | 期望 | 实测 |
+|---|---|---|
+| 张开手掌 | `ignite` 1 次、不报捏取 | ✓ `ignite=1`、`pinching=false` |
+| 握拳 | 星爆 toggle 1 次、持续握拳不重复 | ✓ `scatter=1` 后稳定，`phase` 内不再增加 |
+| 捏取 | 只开盒、不触发星爆 | ✓ `pinching=true`、`scatter` 不增、`gift action=open` |
+| 第二次握拳 | 星爆再 toggle 一次 | ✓ `scatter=2`，`scatterMode` 回到 true |
+| 无手 | 手势名清空、latch 重置、可再次触发 | ✓ |
+
+### 18.7 测试台同步（gesture-lab.html）
+
+1. 判定函数抄同一套：新增 `dist3()` / `curlShape()`，`pinching` 换成 `pinchRatio < CFG.pinchEnter && asym >= CFG.asymPinch`，`hold.fist` 用 `fistLike`，`palmSuppressed` 加 `curlAvg > CFG.curlOpen` 分支。
+2. 读数表新增三行：`四指蜷曲 curlAvg`、`食指凸出 asym`（带「四指同步（拳）」/「食指凸出（捏）」标签）、`判定 fistLike`。
+3. 预设判定改口径：握拳看 `fistLike`（mask 兼容保留），捏取文案改成 `ratio / asym`。
+4. 参数对比表新增四项，chip 仍显示「参数一致」才算和主页面对齐。
+5. **踩坑**：测试台原来把任何输入都压进固定 640×360 画布，竖幅手掌图被 contain 到 270 px 宽，MediaPipe 的 z 估计失真——同一张图 `curlAvg` 从 1.27 掉到 0.91。改成按图片真实比例建画布（长边封顶 640）并令 `AR = 画布宽/高` 后恢复；摄像头切回 640×360 时把 `AR` 重置成 16/9。
+6. 另一个坑：截图 fixture 里常有第二只手（比如搭在键盘上的那只），`numHands: 1` 时 MediaPipe 可能选它，`palmScale` 只剩 0.0995、`pinchRatio` 1.77。验证必须用**只含目标手**的紧裁图，否则读数是垃圾。
+
+### 18.8 仍需注意
+
+- 握拳需保持约 270 ms（4 帧 @15 Hz）才触发，这是有意的去抖，不是延迟 bug。
+- `curlFist 0.85` 对「半握键盘」的手势（手指搭在桌面上）可能误判成握拳；真机上如果发现路过键盘就星爆，把 `curlFist` 收到 0.75。
+- 双手仍只取第一只（`numHands: 1`）。

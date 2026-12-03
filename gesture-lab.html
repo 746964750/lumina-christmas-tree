@@ -1,0 +1,872 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LUMINA · 手势调试台</title>
+<style>
+  :root {
+    --bg: #04070f;
+    --panel: #0a1120;
+    --panel-2: #0d1728;
+    --line: rgba(150, 200, 255, .14);
+    --txt: #dbe6f7;
+    --dim: rgba(198, 216, 244, .55);
+    --cyan: #7cffd8;
+    --blue: #96dcff;
+    --warn: #ffcf7a;
+    --bad: #ff8f8f;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    background: radial-gradient(1200px 600px at 50% -10%, #0d1a33 0%, var(--bg) 60%);
+    color: var(--txt);
+    font: 13px/1.5 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    min-height: 100vh;
+    padding: 14px 18px 40px;
+  }
+  a { color: var(--blue); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  header {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding-bottom: 12px; border-bottom: 1px solid var(--line); margin-bottom: 14px;
+  }
+  h1 { font-size: 15px; font-weight: 600; letter-spacing: .04em; margin: 0; }
+  h1 span { color: var(--dim); font-weight: 400; margin-left: 6px; letter-spacing: .1em; }
+  .spacer { flex: 1; }
+  .chip {
+    font: 11px/1 ui-monospace, SFMono-Regular, Consolas, monospace;
+    padding: 6px 9px; border-radius: 999px;
+    border: 1px solid var(--line); background: rgba(9, 18, 33, .8); color: var(--dim);
+    letter-spacing: .04em; white-space: nowrap;
+  }
+  .chip.ok  { color: var(--cyan); border-color: rgba(124, 255, 216, .3); }
+  .chip.bad { color: var(--bad);  border-color: rgba(255, 143, 143, .3); }
+
+  button {
+    font: inherit; font-size: 12px; color: var(--txt);
+    background: rgba(16, 30, 52, .9); border: 1px solid var(--line);
+    padding: 7px 13px; border-radius: 8px; cursor: pointer;
+    transition: border-color .18s, background .18s, color .18s;
+  }
+  button:hover { border-color: rgba(150, 210, 255, .42); background: rgba(22, 40, 68, .95); }
+  button.primary { border-color: rgba(124, 255, 216, .34); color: #c9fff2; }
+  button.on { border-color: rgba(124, 255, 216, .6); background: rgba(20, 58, 52, .7); color: #d6fff6; }
+
+  main { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 820px) { main { grid-template-columns: 1fr; } }
+
+  .pane { border: 1px solid var(--line); border-radius: 12px; background: var(--panel); overflow: hidden; }
+  .pane-hd {
+    display: flex; align-items: baseline; gap: 8px;
+    padding: 8px 12px; border-bottom: 1px solid var(--line);
+    font-size: 12px; letter-spacing: .05em; color: var(--dim);
+  }
+  .pane-hd b { color: var(--txt); font-weight: 600; letter-spacing: .06em; }
+  .pane-hd .hint { font-size: 11px; color: rgba(198, 216, 244, .38); }
+
+  .stage { position: relative; aspect-ratio: 16 / 9; background: #02050c; }
+  .stage video, .stage canvas {
+    position: absolute; inset: 0; width: 100%; height: 100%; display: block;
+  }
+  .stage video { object-fit: cover; transform: scaleX(-1); }
+  .stage-empty {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    font-size: 12px; color: rgba(198, 216, 244, .32); letter-spacing: .06em;
+    pointer-events: none;
+  }
+  .stage.drop { outline: 2px dashed rgba(124, 255, 216, .55); outline-offset: -8px; }
+
+  section.card {
+    margin-top: 12px; border: 1px solid var(--line); border-radius: 12px;
+    background: var(--panel); padding: 12px 14px;
+  }
+  section.card > h2 {
+    font-size: 12px; font-weight: 600; letter-spacing: .08em; color: var(--dim);
+    margin: 0 0 10px; text-transform: uppercase;
+  }
+
+  .readout { display: grid; grid-template-columns: 200px 1fr; gap: 18px; align-items: start; }
+  @media (max-width: 820px) { .readout { grid-template-columns: 1fr; } }
+  .biggest .label { font-size: 11px; letter-spacing: .12em; color: var(--dim); }
+  #gesture { font-size: 22px; font-weight: 600; letter-spacing: .04em; color: var(--cyan); margin: 2px 0 6px; }
+  #gesture.idle { color: rgba(198, 216, 244, .45); font-size: 18px; }
+  #gesture-sub { font: 11px/1.6 ui-monospace, Consolas, monospace; color: var(--dim); }
+
+  .bits { display: flex; gap: 5px; margin-top: 8px; }
+  .bit {
+    width: 26px; padding: 3px 0; text-align: center; border-radius: 6px;
+    border: 1px solid var(--line); background: rgba(8, 16, 30, .9);
+    font: 11px/1.4 ui-monospace, Consolas, monospace; color: rgba(198, 216, 244, .4);
+  }
+  .bit i { display: block; font-size: 9px; font-style: normal; color: rgba(198, 216, 244, .3); letter-spacing: .06em; }
+  .bit.on { border-color: rgba(124, 255, 216, .55); color: var(--cyan); background: rgba(16, 44, 40, .8); }
+  .bit.on i { color: rgba(124, 255, 216, .6); }
+
+  table.kv { width: 100%; border-collapse: collapse; font: 12px/1.5 ui-monospace, Consolas, monospace; }
+  table.kv td { padding: 4px 0; border-bottom: 1px dashed rgba(150, 200, 255, .08); vertical-align: middle; }
+  table.kv td:first-child { color: var(--dim); width: 190px; }
+  table.kv td:last-child { text-align: right; color: var(--txt); }
+  table.kv td .tag { font-size: 10px; padding: 1px 6px; border-radius: 999px; margin-left: 6px; }
+  .tag.pass { color: var(--cyan); background: rgba(124, 255, 216, .12); }
+  .tag.fail { color: var(--bad); background: rgba(255, 143, 143, .12); }
+  .tag.warn { color: var(--warn); background: rgba(255, 207, 122, .12); }
+
+  .bar { position: relative; height: 4px; margin-top: 5px; border-radius: 999px; background: rgba(150, 200, 255, .1); }
+  .bar > i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 999px; background: linear-gradient(90deg, #4fd6ff, #7cffd8); transition: width .08s linear; }
+  .bar > b { position: absolute; top: -2px; bottom: -2px; width: 1px; background: rgba(255, 207, 122, .85); }
+
+  .events { font: 11px/1.7 ui-monospace, Consolas, monospace; color: var(--dim); max-height: 118px; overflow: auto; }
+  .events b { color: var(--cyan); font-weight: 400; }
+  .events s { color: var(--warn); text-decoration: none; }
+
+  .presets { display: flex; flex-wrap: wrap; gap: 8px; }
+  .preset { display: flex; align-items: center; gap: 8px; padding: 7px 11px; }
+  .preset .dots { font: 10px/1 ui-monospace, Consolas, monospace; color: rgba(198, 216, 244, .45); letter-spacing: .08em; }
+  .verdict { font-size: 11px; min-height: 18px; color: var(--dim); }
+  .verdict.ok { color: var(--cyan); }
+  .verdict.no { color: var(--bad); }
+  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .muted { color: rgba(198, 216, 244, .38); font-size: 11px; }
+  .loop { display: flex; gap: 16px; flex-wrap: wrap; font: 12px/1.6 ui-monospace, Consolas, monospace; }
+  .loop span { color: var(--dim); }
+  .loop b { color: var(--txt); font-weight: 400; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>手势调试台<span>GESTURE LAB</span></h1>
+  <span class="chip" id="chip-param">参数校验中</span>
+  <span class="spacer"></span>
+  <span class="chip" id="chip-model">模型未加载</span>
+  <span class="chip" id="chip-fps">0 fps</span>
+  <button id="btn-cam" class="primary">开启摄像头</button>
+  <a href="./index.html" style="font-size:12px">← 回主页</a>
+</header>
+
+<main>
+  <section class="pane">
+    <div class="pane-hd"><b>原始画面</b><span class="hint">镜像显示 · 拖入图片或 Ctrl+V 粘贴可替换</span></div>
+    <div class="stage" id="stage-1">
+      <video id="video" muted playsinline></video>
+      <div class="stage-empty" id="empty-1">未开启摄像头</div>
+    </div>
+  </section>
+  <section class="pane">
+    <div class="pane-hd"><b>关键点叠加</b><span class="hint">21 点 / 22 边 · 与左图同帧同坐标</span></div>
+    <div class="stage" id="stage-2">
+      <canvas id="skel" width="960" height="540"></canvas>
+      <div class="stage-empty" id="empty-2">等待关键点</div>
+    </div>
+  </section>
+</main>
+
+<section class="card">
+  <div class="readout">
+    <div class="biggest">
+      <div class="label">当前手势</div>
+      <div id="gesture" class="idle">未检测到手</div>
+      <div class="bits" id="bits">
+        <div class="bit" data-i="0"><i>拇</i>–</div>
+        <div class="bit" data-i="1"><i>食</i>–</div>
+        <div class="bit" data-i="2"><i>中</i>–</div>
+        <div class="bit" data-i="3"><i>无名</i>–</div>
+        <div class="bit" data-i="4"><i>小指</i>–</div>
+      </div>
+      <div id="gesture-sub">mask —</div>
+    </div>
+
+    <table class="kv">
+      <tr><td>捏取比 d(4,8)/掌心宽</td><td id="v-pinch">—</td></tr>
+      <tr><td colspan="2">
+        <div class="bar"><i id="bar-pinch" style="width:0%"></i><b id="mark-enter"></b></div>
+        <div class="muted">左端 0 · 黄线 pinchEnter <span id="t-enter">0.46</span> · 越靠左越接近捏合</div>
+      </td></tr>
+      <tr><td>食指前伸 indexUp</td><td id="v-index">—</td></tr>
+      <tr><td>四指蜷曲 curlAvg</td><td id="v-curl">—</td></tr>
+      <tr><td>食指凸出 asym</td><td id="v-asym">—</td></tr>
+      <tr><td>判定 fistLike</td><td id="v-fistlike">—</td></tr>
+      <tr><td>d(4,8) 原始距离</td><td id="v-d48">—</td></tr>
+      <tr><td>掌心宽 palmScale</td><td id="v-palm">—</td></tr>
+      <tr><td>拇指 d(4,17)/掌心宽</td><td id="v-thumb">—</td></tr>
+      <tr><td>判定 pinching</td><td id="v-pinching">—</td></tr>
+      <tr><td>置信度 / 手性</td><td id="v-conf">—</td></tr>
+      <tr><td>检测帧率</td><td id="v-fps">—</td></tr>
+    </table>
+  </div>
+</section>
+
+<section class="card">
+  <h2>捏取消费闭环（与主页同一套规则：260 ms 去抖 · 动画期丢弃 · 上升沿只消费一次）</h2>
+  <div class="row">
+    <label class="chip"><input type="checkbox" id="sim-on" checked> 参与推演</label>
+    <button id="btn-reset">重置</button>
+    <button id="btn-replay">重放这次捏合</button>
+  </div>
+  <div class="loop" style="margin-top:10px">
+    <span>状态 <b id="s-state">idle</b></span>
+    <span>动作 <b id="s-action">—</b></span>
+    <span>模拟弹窗 <b id="s-modal">关</b></span>
+    <span>开 <b id="s-open">0</b> / 关 <b id="s-close">0</b></span>
+  </div>
+  <div class="muted" style="margin-top:8px">开合计数器应严格交替：捏一次开、松手再捏一次关；同一次捏合（按住不放）只会计数一次。</div>
+</section>
+
+<section class="card">
+  <h2>手势预设 · 快速复现</h2>
+  <div class="presets" id="presets"></div>
+  <div class="verdict" id="verdict" style="margin-top:10px">选一个预设，然后对着摄像头做同样的手型；判定与预设一致会显示 ✓。</div>
+</section>
+
+<section class="card">
+  <h2>事件流</h2>
+  <div class="events" id="events"></div>
+</section>
+
+<section class="card">
+  <h2>参数对照（从 index.html 实时读取，防两套阈值漂移）</h2>
+  <table class="kv" id="params"></table>
+</section>
+
+<script type="module">
+/* ============================================================================
+   LUMINA 手势调试台
+   - 左：原始摄像头画面（镜像）  右：21 点骨架叠加（同帧、同坐标翻转）
+   - 判定算式与 index.html 的 GestureClassifier 完全同源（AR 16:9 校正、
+     四指 ratio > 1.05、curlShape 的 curlAvg/asym 拳捏分离、pinchEnter/pinchExit 滞回）
+   - 也吃图片输入：拖拽 / 选择 / Ctrl+V，用于复现截图里的任意手型
+   ============================================================================ */
+
+const CFG = {
+  AR: 16 / 9,
+  pinchEnter: 0.46,
+  pinchExit: 0.78,
+  pinchGuardMs: 420,
+  /* 拳/捏分离（v2 判据）：握拳四指一起蜷 asym ≈ 0，捏取只有食指伸出去 asym 大 */
+  asymPinch: 0.22,
+  asymFist: 0.18,
+  curlFist: 0.85,
+  curlOpen: 0.95,
+  distGain: 2.6,
+  pushSpeed: 0.42,
+  detectIntervalMs: 66,
+  debounceMs: 260,
+  openAnimMs: 620,
+  closeAnimMs: 330,
+};
+document.getElementById('t-enter').textContent = CFG.pinchEnter.toFixed(2);
+
+const MODEL = './models/hand_landmarker.task';
+const CDN   = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+
+const HAND_CONNECTIONS = [
+  [0,1],[1,2],[2,3],[3,4],
+  [0,5],[5,6],[6,7],[7,8],
+  [5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],
+  [13,17],[17,18],[18,19],[19,20],
+  [0,17],
+];
+const TIPS = [4, 8, 12, 16, 20];
+
+const $ = (id) => document.getElementById(id);
+const video    = $('video');
+const skel     = $('skel');
+const sctx     = skel.getContext('2d');
+const empty1   = $('empty-1');
+const empty2   = $('empty-2');
+
+/* 检测专用画布：摄像头帧和图片都画进这里，两种输入走同一条管线 */
+const work = document.createElement('canvas');
+work.width = 640; work.height = 360;
+/* AR = 画布宽/高，dist3 用它把归一化 x 换算成纵向量纲。
+   摄像头固定 16:9；图片输入按图片真实比例建画布，否则竖幅手型被压进 640×360 后只剩 270 px 宽，
+   MediaPipe 的 z 估计和小关节判定都会失真（实测同一张手掌图 curlAvg 从 1.27 掉到 0.91）。 */
+let AR = work.width / work.height;
+const wctx = work.getContext('2d', { willReadFrequently: false });
+
+let landmarker = null;
+let busy = false;
+let source = 'none';        // none | video | image
+let started = false;
+let lastDetect = 0;
+let fpsCount = 0, fpsAt = performance.now(), fps = 0;
+let ema = { mask: '', fps: 0 };
+
+/* ---------------- 手势判定（与主页面同源） ---------------- */
+
+function dist(a, b) {
+  const dx = (a.x - b.x) * AR;
+  const dy = a.y - b.y;
+  return Math.hypot(dx, dy);
+}
+
+function indexExtended(lm) {
+  const a = { x: (lm[8].x - lm[5].x) * AR, y: lm[8].y - lm[5].y };
+  const b = { x: (lm[6].x - lm[5].x) * AR, y: lm[6].y - lm[5].y };
+  return (a.x * b.x + a.y * b.y) > 0 && Math.hypot(a.x, a.y) > Math.hypot(b.x, b.y) * 1.05;
+}
+
+/* 三维距离：z 与 y 同为「掌心宽」量纲，x 先乘 AR 校正 16:9 的横向压缩。
+   与 index.html 的 GestureClassifier.dist3 一致。 */
+function dist3(a, b) {
+  return Math.hypot((a.x - b.x) * AR, a.y - b.y, (a.z - b.z) * AR);
+}
+
+/* 四指蜷曲度：指尖到掌心根（lm[9]）的距离 / 掌心宽。
+   avg 小 = 四指都收；asym = 食指凸出度（食指比其余三指多伸出多少），
+   握拳时四指同步 → asym ≈ 0，捏取时只有食指伸出去 → asym 明显为正。 */
+function curlShape(lm, palmScale) {
+  const c = [8, 12, 16, 20].map((i) => dist3(lm[i], lm[9]) / palmScale);
+  const avg = (c[0] + c[1] + c[2] + c[3]) / 4;
+  const asym = c[0] - (c[1] + c[2] + c[3]) / 3;
+  return { c, avg, asym };
+}
+
+function fingerRatios(lm) {
+  const out = [];
+  for (const [mcp, pip, tip] of [[5,6,8],[9,10,12],[13,14,16],[17,18,20]]) {
+    const a = { x: (lm[tip].x - lm[mcp].x) * AR, y: lm[tip].y - lm[mcp].y };
+    const b = { x: (lm[pip].x - lm[mcp].x) * AR, y: lm[pip].y - lm[mcp].y };
+    const dot = a.x * b.x + a.y * b.y;
+    const lTip = Math.hypot(a.x, a.y), lPip = Math.hypot(b.x, b.y);
+    out.push({ up: dot > 0 && lTip > lPip * 1.05, ratio: lPip ? lTip / lPip : 0, dot });
+  }
+  return out;
+}
+
+function fingersUp(lm, palmScale) {
+  const bits = [dist(lm[4], lm[17]) > palmScale * 1.05 ? 1 : 0];
+  for (const f of fingerRatios(lm)) bits.push(f.up ? 1 : 0);
+  return bits.join('');
+}
+
+/* ---------------- 骨架绘制 ---------------- */
+
+let DPR = Math.min(2, window.devicePixelRatio || 1);
+function fitSkel() {
+  const r = skel.parentElement.getBoundingClientRect();
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  skel.width  = Math.round(r.width * DPR);
+  skel.height = Math.round(r.height * DPR);
+}
+window.addEventListener('resize', fitSkel);
+
+function drawSkeleton(lm) {
+  const W = skel.width, H = skel.height;
+  sctx.clearRect(0, 0, W, H);
+  if (!lm) return;
+
+  /* 左边 video 用 CSS scaleX(-1) 镜像，这里对 x 做同样翻转，骨架与画面严丝合缝 */
+  const mx = (p) => (1 - p.x) * W;
+  const my = (p) => p.y * H;
+
+  sctx.lineCap = 'round';
+  sctx.lineWidth = 3.2 * DPR;
+  sctx.strokeStyle = 'rgba(150, 220, 255, .92)';
+  sctx.beginPath();
+  for (const [a, b] of HAND_CONNECTIONS) {
+    sctx.moveTo(mx(lm[a]), my(lm[a]));
+    sctx.lineTo(mx(lm[b]), my(lm[b]));
+  }
+  sctx.stroke();
+
+  for (let i = 0; i < lm.length; i++) {
+    const tip = TIPS.includes(i);
+    sctx.beginPath();
+    sctx.arc(mx(lm[i]), my(lm[i]), (tip ? 6.0 : 3.6) * DPR, 0, Math.PI * 2);
+    sctx.fillStyle = tip ? 'rgba(124, 255, 216, 1)' : '#fff';
+    sctx.fill();
+  }
+
+  /* 拇指尖↔食指尖：捏取判定的那条线 */
+  sctx.beginPath();
+  sctx.setLineDash([5 * DPR, 5 * DPR]);
+  sctx.lineWidth = 1.6 * DPR;
+  sctx.strokeStyle = 'rgba(255, 207, 122, .85)';
+  sctx.moveTo(mx(lm[4]), my(lm[4]));
+  sctx.lineTo(mx(lm[8]), my(lm[8]));
+  sctx.stroke();
+  sctx.setLineDash([]);
+
+  /* 编号，方便对照 §7.1 的关键点索引表 */
+  sctx.font = (10 * DPR) + 'px ui-monospace, Consolas, monospace';
+  sctx.fillStyle = 'rgba(198, 216, 244, .5)';
+  for (let i = 0; i < lm.length; i++) sctx.fillText(String(i), mx(lm[i]) + 7 * DPR, my(lm[i]) - 6 * DPR);
+}
+
+/* ---------------- 捏取闭环推演 ---------------- */
+
+const sim = {
+  on: true, state: 'idle', wasPinch: false, edgeAt: 0,
+  modalOpen: false, busyUntil: 0, action: '—', open: 0, close: 0, lastAt: 0,
+};
+
+function simReset() {
+  sim.state = 'idle'; sim.wasPinch = false; sim.edgeAt = 0;
+  sim.modalOpen = false; sim.busyUntil = 0; sim.action = '—';
+  sim.open = 0; sim.close = 0;
+  renderSim();
+}
+
+function simStep(pinch, now) {
+  if (!sim.on) return;
+  if (pinch && !sim.wasPinch) {
+    if (now < sim.busyUntil) {
+      sim.action = 'drop:busy';
+    } else if (now - sim.edgeAt < CFG.debounceMs) {
+      sim.action = 'drop:debounce';
+    } else {
+      sim.edgeAt = now;
+      if (sim.modalOpen) {
+        sim.modalOpen = false; sim.close++; sim.action = 'close';
+        sim.busyUntil = now + CFG.closeAnimMs;
+      } else {
+        sim.modalOpen = true; sim.open++; sim.action = 'open';
+        sim.busyUntil = now + CFG.openAnimMs;
+      }
+      log(`捏取↑ → <b>${sim.action}</b>（弹窗${sim.modalOpen ? '开' : '关'}）`);
+    }
+    if (sim.action.startsWith('drop')) log(`捏取↑ → <s>${sim.action}</s>`);
+  }
+  sim.wasPinch = pinch;
+  sim.state = pinch ? (pinch ? 'down' : 'idle') : 'idle';
+  renderSim();
+}
+
+function renderSim() {
+  $('s-state').textContent  = sim.state;
+  $('s-action').textContent = sim.action;
+  $('s-modal').textContent  = sim.modalOpen ? '开' : '关';
+  $('s-open').textContent   = sim.open;
+  $('s-close').textContent  = sim.close;
+}
+
+/* ---------------- 事件流 ---------------- */
+
+const eventsEl = $('events');
+let lastGesture = null, lastPinch = false;
+
+function log(html) {
+  const t = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  const line = document.createElement('div');
+  line.innerHTML = `<span style="color:rgba(198,216,244,.38)">${t}</span> ${html}`;
+  eventsEl.prepend(line);
+  while (eventsEl.children.length > 40) eventsEl.lastChild.remove();
+}
+
+/* ---------------- 判定结果渲染 ---------------- */
+
+const GESTURE_LABEL = { open_palm: '张开手掌', fist: '握拳', peace: '剪刀手', pinch: '捏取' };
+
+function renderReadout(m) {
+  const g = $('gesture');
+  if (!m) {
+    g.textContent = '未检测到手'; g.className = 'idle';
+    $('gesture-sub').textContent = 'mask —';
+    for (const b of document.querySelectorAll('.bit')) { b.classList.remove('on'); b.lastChild.textContent = '–'; }
+    $('v-pinch').textContent = $('v-index').textContent = $('v-d48').textContent = '—';
+    $('v-palm').textContent = $('v-thumb').textContent = $('v-pinching').textContent = '—';
+    $('v-curl').textContent = $('v-asym').textContent = $('v-fistlike').textContent = '—';
+    $('bar-pinch').style.width = '0%';
+    return;
+  }
+  const name = m.pinching ? '捏取' : (m.gesture ? GESTURE_LABEL[m.gesture] : '追踪中');
+  g.textContent = name;
+  g.className = m.pinching || m.gesture ? '' : 'idle';
+
+  const bits = document.querySelectorAll('.bit');
+  for (let i = 0; i < 5; i++) {
+    const on = m.mask[i] === '1';
+    bits[i].classList.toggle('on', on);
+    bits[i].lastChild.textContent = on ? '1' : '0';
+  }
+  $('gesture-sub').textContent = 'mask ' + m.mask + ' · 四指 ' + m.mask.slice(1) + ' · 拇指不计入判定';
+
+  const ratio = m.pinchRatio;
+  $('v-pinch').innerHTML = ratio.toFixed(3) +
+    (m.pinching ? ' <span class="tag pass">已捏合</span>'
+                : ratio < CFG.pinchEnter ? ' <span class="tag warn">距离够近但 asym 不足（更像握拳）</span>' : '');
+  $('bar-pinch').style.width = Math.min(100, (ratio / 1.2) * 100).toFixed(1) + '%';
+  $('mark-enter').style.left = Math.min(100, (CFG.pinchEnter / 1.2) * 100).toFixed(1) + '%';
+
+  $('v-index').innerHTML = m.indexUp
+    ? 'true <span class="tag pass">食指前伸</span>'
+    : 'false <span class="tag warn">食指折回（握拳/收指）</span>';
+  $('v-curl').innerHTML = m.curlAvg.toFixed(3) +
+    (m.curlAvg < CFG.curlFist ? ' <span class="tag pass">四指收拢</span>'
+                              : m.curlAvg > CFG.curlOpen ? ' <span class="tag pass">四指张开</span>' : '');
+  /* asym 是拳/捏的主判据：拳 ≈ 0（四指同步蜷），捏 +0.2 以上（只有食指伸出去）。
+     真机实测握拳 +0.03~+0.09、捏取 +0.31~+0.39、张手 −0.15 量级。 */
+  $('v-asym').innerHTML = (m.asym >= 0 ? '+' : '') + m.asym.toFixed(3) +
+    (m.asym >= CFG.asymPinch ? ' <span class="tag pass">食指凸出（捏）</span>'
+      : m.asym < CFG.asymFist ? ' <span class="tag warn">四指同步（拳）</span>' : '');
+  $('v-fistlike').innerHTML = m.fistLike
+    ? '<span class="tag pass">true</span>'
+    : '<span class="tag fail">false</span>';
+  $('v-d48').textContent = m.d48.toFixed(4);
+  $('v-palm').textContent = m.palmScale.toFixed(4);
+  $('v-thumb').textContent = m.thumbRatio.toFixed(3);
+  /* 四指掩码全给 1、但 pinchRatio 低于 pinchExit：主页面这一帧不会再报 open_palm。
+     单独标出来，否则测试台只显示「捏取」，看不出主页面本会多放一轮齐射。 */
+  $('v-pinching').innerHTML = (m.pinching
+    ? '<span class="tag pass">true</span>'
+    : '<span class="tag fail">false</span>') +
+    (m.palmSuppressed ? ' <span class="tag warn">open_palm 已抑制</span>' : '');
+  $('v-conf').textContent = (m.score != null ? m.score.toFixed(2) : '—') + ' / ' + (m.handed || '—');
+  $('v-fps').textContent = fps + ' fps';
+}
+
+/* ---------------- 手势预设 ---------------- */
+
+const PRESETS = [
+  { key: 'open_palm', label: '张开手掌', expect: '1111', hint: '四指全伸' },
+  { key: 'fist',      label: '握拳',     expect: '0000', hint: '四指全收 · 星爆' },
+  { key: 'peace',     label: '剪刀手',   expect: '1100', hint: '食+中 · 换主题' },
+  { key: 'pinch',     label: '捏取',     expect: null,   hint: '食指前伸 + 拇指靠近' },
+];
+let preset = null;
+
+function buildPresets() {
+  const box = $('presets');
+  for (const p of PRESETS) {
+    const b = document.createElement('button');
+    b.className = 'preset';
+    b.dataset.key = p.key;
+    b.innerHTML = `<span>${p.label}</span><span class="dots">${p.expect ? '四指 ' + p.expect : 'pinchEnter < ' + CFG.pinchEnter}</span>`;
+    b.title = p.hint;
+    b.addEventListener('click', () => {
+      preset = p;
+      for (const el of box.children) el.classList.toggle('on', el === b);
+      $('verdict').className = 'verdict';
+      $('verdict').textContent = `已选「${p.label}」—— ${p.hint}，对着摄像头摆这个手型。`;
+      log(`预设 → <b>${p.label}</b>`);
+    });
+    box.appendChild(b);
+  }
+}
+
+function checkPreset(m) {
+  const v = $('verdict');
+  if (!preset || !m) return;
+  let ok = false, detail = '';
+  if (preset.key === 'pinch') {
+    ok = m.pinching;
+    detail = `pinching=${m.pinching}（ratio ${m.pinchRatio.toFixed(3)} / asym ${m.asym.toFixed(3)}，需 ≥ ${CFG.asymPinch}）`;
+  } else if (preset.key === 'fist') {
+    /* 真机握拳 mask 常给 01111，只看掩码会永远 ✗；以 fistLike 为准，掩码兼容保留 */
+    ok = m.fistLike || m.mask.slice(1) === preset.expect;
+    detail = `fistLike=${m.fistLike}（curlAvg ${m.curlAvg.toFixed(3)} < ${CFG.curlFist}、asym ${m.asym.toFixed(3)} < ${CFG.asymFist}）；四指 ${m.mask.slice(1)}`;
+  } else {
+    const four = m.mask.slice(1);
+    ok = four === preset.expect;
+    detail = `四指 ${four}，期望 ${preset.expect}`;
+  }
+  v.className = 'verdict ' + (ok ? 'ok' : 'no');
+  v.textContent = (ok ? '✓ 与预设一致：' : '✗ 与预设不一致：') + detail;
+}
+
+/* ---------------- 单帧判定 ---------------- */
+
+function consume(result, now) {
+  const lm = result && result.landmarks && result.landmarks[0];
+  drawSkeleton(lm);
+
+  if (!lm) {
+    empty2.style.display = 'flex';
+    renderReadout(null);
+    simStep(false, now);
+    if (lastGesture !== null) { log('手离开画面'); lastGesture = null; }
+    return;
+  }
+  empty2.style.display = 'none';
+
+  const palmScale  = dist(lm[0], lm[9]) || 1e-6;
+  const mask       = fingersUp(lm, palmScale);
+  const d48        = dist(lm[4], lm[8]);
+  const pinchRatio = d48 / palmScale;
+  const thumbRatio = dist(lm[4], lm[17]) / palmScale;
+  const indexUp    = indexExtended(lm);          /* 仅留调试对照，已不参与判定 */
+  const shape      = curlShape(lm, palmScale);
+  const curlAvg    = shape.avg;
+  const asym       = shape.asym;
+  /* v2 判据：四指掩码在真机/截图/视频三种路径下互相矛盾（真机握拳给 01111、
+     真机捏取给 11111、合成图都 10000），不可作判据。改用形状量：
+       pinching = 拇指食指够近 且 食指明显凸出
+       fistLike = 四指都收 且 四指蜷得一样齐                                 */
+  const pinching   = pinchRatio < CFG.pinchEnter && asym >= CFG.asymPinch;
+  const fistLike   = curlAvg < CFG.curlFist && asym < CFG.asymFist;
+
+  /* 只有 4 个手势，主页面靠 hold 帧数去抖；这里用同一套帧数阈值（4 / 6 帧 ≈ 270 / 400 ms @15 Hz） */
+  const four = mask.slice(1);
+  hold.fist  = fistLike ? hold.fist + 1 : 0;
+  hold.peace = four === '1100' ? hold.peace + 1 : 0;
+  let gesture = null;
+  /* 捏取时食指弯成 C 形，tip→PIP 仍可能大于 PIP→MCP，mask 给 1111；
+     张手时 curlAvg 远高于 curlOpen。两个条件都放行才算张开手掌。 */
+  const palmSuppressed = (four === '1111' || curlAvg > CFG.curlOpen) && pinchRatio <= CFG.pinchExit;
+  if ((four === '1111' || curlAvg > CFG.curlOpen) && !palmSuppressed) gesture = 'open_palm';
+  else if (hold.fist >= 4) gesture = 'fist';
+  else if (hold.peace >= 6) gesture = 'peace';
+
+  const m = {
+    mask, gesture, pinchRatio, d48, palmScale, thumbRatio, indexUp, pinching, palmSuppressed,
+    curlAvg, asym, fistLike,
+    score: result.handednesses && result.handednesses[0] ? result.handednesses[0][0].score : null,
+    handed: result.handednesses && result.handednesses[0] ? result.handednesses[0][0].categoryName : null,
+  };
+  renderReadout(m);
+  checkPreset(m);
+
+  if (gesture && gesture !== lastGesture && !pinching) {
+    log(`手势 → <b>${GESTURE_LABEL[gesture]}</b>（mask ${mask}）`);
+  }
+  if (!gesture) lastGesture = null; else lastGesture = gesture;
+
+  if (pinching !== lastPinch) {
+    log(pinching ? '捏取 <b>down</b>' : '捏取 <b>up</b>');
+    lastPinch = pinching;
+  }
+  simStep(pinching, now);
+}
+
+const hold = { fist: 0, peace: 0 };
+
+/* ---------------- 输入：摄像头 ---------------- */
+
+async function openCamera() {
+  const btn = $('btn-cam');
+  if (source === 'video') {
+    for (const t of video.srcObject ? video.srcObject.getTracks() : []) t.stop();
+    video.srcObject = null;
+    source = 'none';
+    btn.textContent = '开启摄像头';
+    btn.classList.remove('on');
+    empty1.style.display = 'flex';
+    empty1.textContent = '摄像头已关闭';
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 640 }, height: { ideal: 360 }, facingMode: 'user' },
+      audio: false,
+    });
+    video.srcObject = stream;
+    video.style.display = 'block';                 // 从图片模式切回摄像头
+    const ghost = $('ghost');
+    if (ghost) ghost.style.display = 'none';
+    await video.play();
+    source = 'video';
+    work.width = 640; work.height = 360; AR = CFG.AR;   /* 图片模式可能改过画布尺寸 */
+    empty1.style.display = 'none';
+    btn.textContent = '关闭摄像头';
+    btn.classList.add('on');
+    log('摄像头就绪 640×360');
+  } catch (e) {
+    empty1.textContent = '摄像头不可用：' + e.name;
+    log('<s>getUserMedia 失败 ' + e.name + '</s>');
+  }
+}
+
+/* ---------------- 输入：图片（拖拽 / 选择 / 粘贴） ---------------- */
+
+const img = new Image();
+img.onload = () => {
+  source = 'image';
+  drawImageToWork();
+  empty1.style.display = 'none';
+  log(`载入图片 ${img.naturalWidth}×${img.naturalHeight}`);
+  if (landmarker) detectOnce(performance.now());
+};
+img.onerror = () => log('<s>图片解码失败</s>');
+
+function drawImageToWork() {
+  /* 画布跟着图片比例走（长边封顶 640）：竖幅手型照不再被压进 16:9 里缩成一小块，
+     截图里两只手的情况也能靠比例还原出更可信的 z。 */
+  const MAX = 640;
+  const s = Math.min(1, MAX / Math.max(img.naturalWidth, img.naturalHeight));
+  const W = Math.max(160, Math.round(img.naturalWidth * s));
+  const H = Math.max(160, Math.round(img.naturalHeight * s));
+  if (work.width !== W || work.height !== H) { work.width = W; work.height = H; }
+  AR = W / H;
+  const w = W, h = H;
+  /* contain 而不是 cover：手型照片必须完整保留，裁掉手腕就检测不到 */
+  wctx.fillStyle = '#05070f';
+  wctx.fillRect(0, 0, W, H);
+  wctx.drawImage(img, (W - w) / 2, (H - h) / 2, w, h);
+  /* 左窗用同一张图（未镜像的 CSS 会做 scaleX(-1)，与骨架一致） */
+  video.style.display = 'none';
+  let ghost = $('ghost');
+  if (!ghost) {
+    ghost = document.createElement('canvas');
+    ghost.id = 'ghost';
+    ghost.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:contain;transform:scaleX(-1)';
+    ghost.width = W; ghost.height = H;
+    ghost.style.background = '#05070f';
+    $('stage-1').appendChild(ghost);
+  }
+  ghost.getContext('2d').drawImage(work, 0, 0);
+  ghost.style.display = 'block';
+}
+
+function loadFile(file) {
+  if (!file || !/^image\//.test(file.type)) return;
+  const url = URL.createObjectURL(file);
+  img.src = url;
+}
+
+function bindInputs() {
+  const s1 = $('stage-1');
+  s1.addEventListener('dragover', (e) => { e.preventDefault(); s1.classList.add('drop'); });
+  s1.addEventListener('dragleave', () => s1.classList.remove('drop'));
+  s1.addEventListener('drop', (e) => {
+    e.preventDefault(); s1.classList.remove('drop');
+    loadFile(e.dataTransfer.files && e.dataTransfer.files[0]);
+  });
+  window.addEventListener('paste', (e) => {
+    const items = e.clipboardData && e.clipboardData.items;
+    if (!items) return;
+    for (const it of items) if (it.type.indexOf('image') === 0) { loadFile(it.getAsFile()); break; }
+  });
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'v' && (e.ctrlKey || e.metaKey)) return;   // 让系统粘贴
+  });
+}
+
+/* ---------------- 检测循环 ---------------- */
+
+function detectOnce(now) {
+  if (!landmarker || busy) return;
+  busy = true;
+  try {
+    const r = landmarker.detect(work);
+    consume(r, now);
+    fpsCount++;
+  } catch (err) {
+    log('<s>detect 失败：' + (err && err.message ? err.message : err) + '</s>');
+  } finally {
+    busy = false;
+  }
+}
+
+function pumpVideo() {
+  if (source === 'video' && video.readyState >= 2) {
+    const W = work.width, H = work.height;
+    const vw = video.videoWidth || 640, vh = video.videoHeight || 360;
+    const s = Math.max(W / vw, H / vh);
+    wctx.drawImage(video, (W - vw * s) / 2, (H - vh * s) / 2, vw * s, vh * s);
+  }
+}
+
+function loop() {
+  requestAnimationFrame(loop);
+  if (!landmarker) return;
+
+  const now = performance.now();
+  if (source === 'video') pumpVideo();
+
+  if (source !== 'none' && now - lastDetect >= CFG.detectIntervalMs) {
+    lastDetect = now;
+    detectOnce(now);
+  }
+
+  if (now - fpsAt >= 1000) {
+    fps = Math.round(fpsCount * 1000 / (now - fpsAt));
+    fpsCount = 0; fpsAt = now;
+    $('chip-fps').textContent = fps + ' fps';
+    if (source === 'none') renderReadout(null);
+  }
+}
+
+/* ---------------- 模型加载 ---------------- */
+
+async function boot() {
+  try {
+    const vision = await import(CDN + '/vision_bundle.mjs');
+    const fileset = await vision.FilesetResolver.forVisionTasks(CDN + '/wasm');
+    landmarker = await vision.HandLandmarker.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: MODEL, delegate: 'GPU' },
+      runningMode: 'IMAGE',            // 两种输入都先画进 work 画布，统一走 IMAGE
+      numHands: 1,
+      minHandDetectionConfidence: 0.6,
+      minTrackingConfidence: 0.6,
+    });
+    $('chip-model').textContent = '模型就绪';
+    $('chip-model').className = 'chip ok';
+    log('HandLandmarker 就绪（IMAGE 模式 · 统一走 work 画布）');
+  } catch (e) {
+    $('chip-model').textContent = '模型加载失败';
+    $('chip-model').className = 'chip bad';
+    log('<s>模型加载失败：' + (e && e.message ? e.message : e) + '（需 http 访问，file:// 不可用）</s>');
+    return;
+  }
+  loop();
+}
+
+/* ---------------- 参数对照 ---------------- */
+
+const PARAM_ROWS = [
+  ['pinchEnter',   'CFG.pinchEnter',   0.46, '拇指尖↔食指尖 < 掌心宽 × 该值 → 捏住'],
+  ['pinchExit',    'CFG.pinchExit',    0.78, '松开阈值（滞回），同时是握拳保护带边界'],
+  ['pinchGuardMs', 'CFG.pinchGuardMs', 420,  '捏取后抑制握拳/剪刀手的余温'],
+  ['distGain',     'CFG.distGain',     2.6,  '推拉灵敏度'],
+  ['pushSpeed',    'CFG.pushSpeed',    0.42, '推拉死区（掌心宽变化率 /s）'],
+  ['asymPinch',    'CFG.asymPinch',    0.22, '捏取的食指凸出下限'],
+  ['asymFist',     'CFG.asymFist',     0.18, '握拳的食指凸出上限'],
+  ['curlFist',     'CFG.curlFist',     0.85, '握拳的四指蜷曲上限'],
+  ['curlOpen',     'CFG.curlOpen',     0.95, '张开手掌的四指蜷曲下限'],
+];
+
+async function checkParams() {
+  const box = $('params');
+  let src = '';
+  try {
+    const res = await fetch('./index.html', { cache: 'no-store' });
+    src = await res.text();
+  } catch (e) { /* 忽略 */ }
+
+  const read = (key) => {
+    const m = src.match(new RegExp(key + '\\s*:\\s*([0-9.]+)'));
+    return m ? parseFloat(m[1]) : null;
+  };
+  let drift = 0, rows = '';
+  for (const [key, path, fallback, note] of PARAM_ROWS) {
+    const fileVal = read(key);
+    const myVal = eval(path);
+    const same = fileVal !== null && Math.abs(fileVal - myVal) < 1e-9;
+    if (fileVal !== null && !same) drift++;
+    rows += `<tr><td>${key} <span class="muted">${note}</span></td><td>` +
+      (fileVal === null ? `<span class="tag warn">index.html 未读到</span>` : `${fileVal}`) +
+      (fileVal === null ? '' : same ? ' <span class="tag pass">与页面一致</span>' : ' <span class="tag fail">漂移</span>') +
+      `</td></tr>`;
+  }
+  box.innerHTML = rows;
+  const chip = $('chip-param');
+  if (!src) { chip.textContent = '参数未校验'; chip.className = 'chip bad'; }
+  else if (drift) { chip.textContent = drift + ' 项漂移'; chip.className = 'chip bad'; }
+  else { chip.textContent = '参数一致'; chip.className = 'chip ok'; }
+}
+
+/* ---------------- 启动 ---------------- */
+
+buildPresets();
+bindInputs();
+simReset();
+fitSkel();
+$('btn-cam').addEventListener('click', openCamera);
+$('btn-reset').addEventListener('click', () => { simReset(); log('推演已重置'); });
+$('btn-replay').addEventListener('click', () => { sim.wasPinch = false; log('重放：把这次捏合当新的上升沿'); });
+$('sim-on').addEventListener('change', (e) => { sim.on = e.target.checked; log('推演 ' + (sim.on ? '开启' : '关闭')); });
+renderReadout(null);
+boot();
+checkParams();
+
+/* ?img=./shot.png 直接载入一张手型截图，便于复现和跑自动化 */
+const qImg = new URLSearchParams(location.search).get('img');
+if (qImg) img.src = qImg;
+</script>
+</body>
+</html>

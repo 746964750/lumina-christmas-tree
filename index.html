@@ -3317,6 +3317,12 @@ window.LuminaEngine = (function () {
             return;
           }
 
+          // 礼盒优先：命中礼盒就吃掉这次点击，不再触发树的涟漪或天空烟花
+          if (window.__luminaGifts && window.__luminaGifts.consumeClick(clientX, clientY)) {
+            this.isDragging = false;
+            return;
+          }
+
           const rect = el.getBoundingClientRect();
           const ndcX = ((clientX - rect.left) / rect.width) * 2 - 1;
           const ndcY = 1 - ((clientY - rect.top) / rect.height) * 2;
@@ -3679,7 +3685,7 @@ window.LuminaEngine = (function () {
       const rippleActive = this.treeRippleAge < 2.2;
 
       // Slow dignified rotation of the tree
-      const treeRot = t * (lit ? 0.24 : 0.09);
+      const treeRot = t * (lit ? 0.115 : 0.045);      // 自转减速：约 55 s 一圈（原 26 s）
 
       // ---- 0. SERENE DORMANT CLICK-TO-IGNITE OPENING STATE (Before User Clicks!) ----
       if (!lit) {
@@ -4738,10 +4744,18 @@ const CONFIG = {
   smoothing: 0.3,                // 手掌中心 / 尺度的 EMA
   yawGain: 0.0052,               // 与 pointermove 同系数，手感一致
   pitchGain: 0.0032,
-  distGain: 9.0,
+  distGain: 2.6,                 // 原 9.0：手掌前后一动镜头就窜出去，降到 1/3.5
   pitchClamp: [-0.18, 0.34],
   distClamp: [9.8, 21.0],        // 与 wheel 的 clamp 完全一致
-  pushSpeed: 0.25,               // palmScale 变化率阈值 /s
+  pushSpeed: 0.42,               // palmScale 变化率阈值 /s（原 0.25，加大死区，手微晃不再变焦）
+  pinchEnter: 0.46,              // 拇指尖↔食指尖 < 掌心宽 *0.46 → 捏住（原 0.42，实测偏紧）
+  pinchExit: 0.78,               // 松开阈值（滞回）；同时是「握拳保护带」的边界
+  pinchGuardMs: 420,             // 捏取结束后继续抑制握拳的余温，避免「捏 → 变拳 → 星爆」
+  pinchFrames: 2,                // 连续 N 帧命中才算捏住（15 Hz 下 ≈130 ms，单帧抖动不算）
+  asymPinch: 0.22,               // 指尖凸出度闸：拳 +0.09 / 捏 +0.31~+0.39，取中间留 2.4 / 1.4 倍余量
+  asymFist: 0.18,                // 握拳要求食指不比其余三指凸出（挡住捏取）
+  curlFist: 0.85,                // 四指平均蜷曲度 < 0.85 = 都蜷着（实测拳 0.61 / 张手 1.27~1.37）
+  curlOpen: 0.95,                // 四指平均蜷曲度 > 0.95 = 全伸（掩码误判成 10000 时的兜底）
 };
 
 /* ---------------- 预览窗样式（首次启用时注入一次） ---------------- */
@@ -4976,6 +4990,7 @@ class GestureClassifier {
     this.cooldown = { palm: 0, fist: 0, peace: 0 };   // 记录「下次可触发时刻」
     this.emaCx = null;
     this.latch = "";                // 当前已触发过的手势，用于边沿检测
+    this.pinchGuardUntil = 0;       // 捏取保护带截止时刻：此期间不累加握拳 / 剪刀手
   }
 
   /* 关键点坐标是「x 除以宽、y 除以高」的归一化值，两者量纲不同。
@@ -4987,6 +5002,32 @@ class GestureClassifier {
     const dx = (a.x - b.x) * GestureClassifier.AR;
     const dy = a.y - b.y;
     return Math.hypot(dx, dy);
+  }
+
+  /* 3D 蜷曲形状：每个指尖到掌心中心（lm[9]）的距离 ÷ 掌心宽。z 与 x 同为「按画面宽归一化」
+     的量纲，乘 AR 后与 y 同单位，三轴才可比。
+       握拳   curl [0.69,0.58,0.58,0.63] curlAvg 0.62 asym +0.09
+       捏取   curl [0.85,0.70,0.52,0.38] curlAvg 0.61 asym +0.32
+       张开   curl [1.26,1.08,1.33,1.82] curlAvg 1.37 asym −0.15
+     asym = 食指 − 其余三指均值。握拳时四指一起蜷，食指不凸出（asym≈0）；捏取时只有食指
+     伸出去（asym 大）；张开时小指最远，食指反而不突出（asym 为负）。
+     2D 的 tip/PIP 长度比会随手掌朝向整体漂移（真机握拳读出 01111、捏取读出 11111），
+     asym 是这三个手形之间唯一留出 3 倍余量的量。 */
+  static curlShape(lm, palmScale) {
+    const AR = GestureClassifier.AR;
+    const d3 = (a, b) => Math.hypot((a.x - b.x) * AR, a.y - b.y, (a.z - b.z) * AR);
+    const c = [8, 12, 16, 20].map((i) => d3(lm[i], lm[9]) / palmScale);
+    const avg = (c[0] + c[1] + c[2] + c[3]) / 4;
+    const asym = c[0] - (c[1] + c[2] + c[3]) / 3;
+    return { c, avg, asym };
+  }
+
+  /* 食指是否前伸（2D 版）。曾用作拳/捏的判据，但它在真机上会随手掌朝向整体漂移
+     （真机握拳也返回 true），判定已改用 curlShape().asym，这里只留给调试对照。 */
+  static indexExtended(lm, AR) {
+    const a = { x: (lm[8].x - lm[5].x) * AR, y: lm[8].y - lm[5].y };
+    const b = { x: (lm[6].x - lm[5].x) * AR, y: lm[6].y - lm[5].y };
+    return (a.x * b.x + a.y * b.y) > 0 && Math.hypot(a.x, a.y) > Math.hypot(b.x, b.y) * 1.05;
   }
 
   // 返回 5 bit 手指掩码，顺序 拇指/食指/中指/无名/小指，1 = 伸直
@@ -5030,16 +5071,45 @@ class GestureClassifier {
     const cd = this.cooldown;
     for (const k in cd) if (cd[k] && cd[k] <= now) cd[k] = 0;
 
-    /* 只认四指，拇指不参与判定。握拳时拇指贴在掌侧的位置因人而异，
-       实测 dist(4,17)/palmScale 在 0.96 上下浮动（阈值 1.05），握得稍松就掉到 1.0 以上，
-       mask 变成 "10000" 而永不等于 "00000"——这是「握拳没反应」的真正原因。 */
+    /* 拇指不参与判定（握拳时拇指贴在掌侧的位置因人而异，实测 0.96 上下浮动，阈值 1.05 太紧）。
+       four 现在只给剪刀手和张开手掌当辅证，握拳不再看它。 */
     const four = mask.slice(1);
 
-    this.hold.fist  = four === "0000" ? this.hold.fist + 1 : 0;    // ≈270 ms @15 Hz
-    this.hold.peace = four === "1100" ? this.hold.peace + 1 : 0;   // ≈400 ms @15 Hz
+    /* 捏取（拇指尖↔食指尖）留给礼盒层。捏东西时其余三指常顺势收拢，
+       只看距离会把它读成握拳去开关星爆——判据换成 3D 形状，见下。 */
+    const pinchRatio = GestureClassifier.dist(lm[4], lm[8]) / palmScale;
 
+    /* 掩码在真机上不可靠：真机握拳读出 01111、真机捏取读出 11111、静态图两者都是 10000，
+       同一套代码三种结果——2D 的 tip/PIP 长度比会随手掌朝向整体漂移，不能当判据。
+       改用 curlShape 的 3D 形状后三张 fixture 一次分清：
+         握拳 curlAvg 0.61 asym +0.09 / 捏取 0.61~0.67 asym +0.31~+0.39 / 张开 1.27~1.37 asym −0.15。
+       asym 是拳与捏之间唯一留出 3 倍余量的量，所以拿它当闸。 */
+    const shape = GestureClassifier.curlShape(lm, palmScale);
+    const curlAvg = shape.avg, asym = shape.asym;
+
+    /* 保护带边界用 pinchExit（不是 pinchEnter）。捏取时拇指/食指距离在 0.46~0.78 之间抖动，
+       若按 enter 判定，保护带瞬间失效、握拳计数立刻累加 —— 捏取就变成星爆，这就是两者打架的原因。
+       捏完再留 pinchGuardMs 的余温，松手那几帧也不会被当成握拳。 */
+    const pinchLike = pinchRatio < CONFIG.pinchExit && asym >= CONFIG.asymPinch;
+    if (pinchLike) this.pinchGuardUntil = now + CONFIG.pinchGuardMs;
+    const pinchGuard = now < this.pinchGuardUntil;
+
+    /* 握拳改用形状判定。真机握拳 mask 读出 01111，四个 bit 的严格相等永远匹配不上——
+       这是「握拳没星爆」在真机上的第二层原因（第一层是捏取误触发 pinchGuard，
+       把 hold.fist 冻在 0，见 v0.9 的修复）。
+       curlAvg 小 = 四指都蜷着；asym 小 = 食指没比其余凸出（排除捏取）。 */
+    const fistLike = curlAvg < CONFIG.curlFist && asym < CONFIG.asymFist;
+
+    this.hold.fist  = (fistLike && !pinchGuard) ? this.hold.fist + 1 : 0;            // ≈270 ms @15 Hz
+    this.hold.peace = (four === "1100" && !pinchGuard) ? this.hold.peace + 1 : 0;   // ≈400 ms @15 Hz
+
+    /* 真机捏取时食指是弯的，但 tip→PIP 距离仍大于 PIP→MCP，mask 直接给成 11111
+       （实测 pinch 0.163 那一帧就是 11111），不给它开口子就会「捏一下放一轮齐射」。
+       张手留两条路兜住：掩码全 1111，或四指都离掌心很远（curlAvg 大）；再叠
+       pinchRatio > pinchExit 挡掉拳头与捏取（两者实测 0.16~0.27，真张手 1.0~1.5）。
+       不用 pinchGuard 是因为它带 420 ms 余温，「捏完立刻张手」会被吞掉一个动作。 */
     let gesture = null;
-    if (four === "1111") gesture = "open_palm";
+    if ((four === "1111" || curlAvg > CONFIG.curlOpen) && pinchRatio > CONFIG.pinchExit) gesture = "open_palm";
     else if (this.hold.fist >= 4) gesture = "fist";
     else if (this.hold.peace >= 6) gesture = "peace";
 
@@ -5130,6 +5200,7 @@ async function start() {
     const g = clf.classify(lm, now);
     preview.draw(lm, g.mask, g.event, fps, now);   // 调试画面永远先更新
     bind(window.__lumina && window.__lumina.engine, g);
+    publishPointer(lm, g, now);                    // 把指尖/捏合状态交给礼盒层
   };
   loop();
 }
@@ -5141,6 +5212,38 @@ async function stop() {
   if (preview) { preview.destroy(); preview = null; }
   if (landmarker) { try { landmarker.close(); } catch (_) {} landmarker = null; }
   clf.prev = null; clf.emaCx = null; clf.latch = ""; fps = 0; frames = 0;
+  pinchHeld = false; pinchFrames = 0; window.__luminaGesture = null;
+}
+
+/* ---------------- 指针发布：给礼盒层读的只读快照 ----------------
+   手势模块是独立闭包，礼盒层要拿同一份指尖坐标才能做圆圈光标与「捏取开盒」。
+   这里只写快照，不参与任何判定，也不改变原有手势行为。 */
+let pinchHeld = false;
+let pinchFrames = 0;
+
+function publishPointer(lm, g, now) {
+  const palm = GestureClassifier.dist(lm[0], lm[9]) || 1e-6;
+  const ratio = GestureClassifier.dist(lm[4], lm[8]) / palm;
+
+  /* 捏合确认：① 形状必须像「只有食指伸出去」（asym 大）——握拳的 d48 只有 0.19~0.27，比 pinchEnter 还小；
+            ② 连续 pinchFrames 帧
+     命中才算数。检测只有 12–15 Hz，两帧 ≈130 ms，手感上仍是「一捏就中」，但误触少一个量级。 */
+  const shape = GestureClassifier.curlShape(lm, palm);
+  const pinchNow = ratio < CONFIG.pinchEnter && shape.asym >= CONFIG.asymPinch;
+  const pinchOff = ratio > CONFIG.pinchExit || shape.asym < CONFIG.asymPinch * 0.6;
+  if (pinchNow) pinchFrames++;
+  else if (pinchOff) { pinchFrames = 0; pinchHeld = false; }
+  if (!pinchHeld && pinchFrames >= CONFIG.pinchFrames) pinchHeld = true;
+
+  window.__luminaGesture = {
+    active: true,
+    ts: now,
+    nx: 1 - lm[8].x,        // 食指尖，镜像到屏幕方向（与预览窗一致）
+    ny: lm[8].y,
+    pinchRatio: ratio,
+    pinching: pinchHeld,
+    gesture: g.event,
+  };
 }
 
 /* ---------------- HUD 按钮 ---------------- */
@@ -5199,6 +5302,651 @@ function mount() {
   bar.appendChild(btn);
 }
 mount();
+</script>
+
+<!-- ==== Tree Gifts：挂在树上的礼盒 + 圆圈光标 + 开盒弹窗 ====
+     设计要点
+     1. 礼盒是 DOM，但位置由 engine.viewProjMat 把 3D 世界坐标投到屏幕算出来，
+        所以它跟着树体旋转、相机拖拽、滚轮推拉一起动，不是钉死在屏幕上的贴纸。
+     2. 礼盒层 pointer-events:none。点击统一由 engine 的 onUp 调 consumeClick 判定，
+        鼠标点击与手势「捏取」因此走同一个入口，也不会挡住画布的拖拽旋转。
+     3. 动画全部交给 CSS keyframes + WAAPI，JS 只负责状态与时序。 -->
+<style id="gift-css">
+/* ---- 画布上隐藏系统光标：圆圈光标接管主交互区，HUD 上仍保留箭头 ---- */
+#scene-canvas { cursor: none; }
+#scene-canvas:active { cursor: none; }
+
+/* ---- 光点挂饰层：与画面粒子同质化的柔光球，不抢树体 ---- */
+.gift-layer {
+  position: fixed; inset: 0; z-index: 18;
+  pointer-events: none;
+  contain: layout style;
+}
+.gift {
+  position: absolute; left: 0; top: 0;
+  width: 1em; height: 1em;
+  margin: -0.5em 0 0 -0.5em;
+  font-size: 100px;              /* 基准尺寸；实际大小靠 transform scale，避免每帧改 font-size 触发重排 */
+  transform-origin: 50% 50%;
+  will-change: transform, opacity;
+  opacity: 0;
+  backface-visibility: hidden;
+}
+.gift-halo {                     /* 外层大柔光 */
+  position: absolute; left: 50%; top: 50%;
+  width: 264%; height: 264%; margin: -132% 0 0 -132%;
+  border-radius: 50%;
+  background:
+    radial-gradient(circle, var(--g-halo) 0%, rgba(0, 0, 0, 0) 38%),
+    radial-gradient(circle, var(--g-halo) 0%, rgba(0, 0, 0, 0) 70%);
+  filter: blur(7px);
+  animation: gift-breathe var(--g-dur, 4.6s) ease-in-out infinite;
+  animation-delay: var(--g-delay, 0s);
+  will-change: transform, opacity;
+  transition: filter .3s ease;
+}
+.gift-spark {                    /* 十字星芒，低透明度 */
+  position: absolute; left: 50%; top: 50%;
+  width: 74%; height: 74%; margin: -37% 0 0 -37%;
+  background:
+    radial-gradient(ellipse 11% 48% at 50% 50%, rgba(255, 255, 255, .5), rgba(255, 255, 255, 0) 72%),
+    radial-gradient(ellipse 48% 11% at 50% 50%, rgba(255, 255, 255, .42), rgba(255, 255, 255, 0) 72%);
+  opacity: .34;
+  animation: gift-twinkle 5.2s ease-in-out infinite;
+  animation-delay: var(--g-delay, 0s);
+  will-change: transform, opacity;
+}
+.gift-core {                     /* 核心亮点 */
+  position: absolute; left: 50%; top: 50%;
+  width: 15%; height: 15%; margin: -7.5% 0 0 -7.5%;
+  border-radius: 50%;
+  background: radial-gradient(circle, #fff 0%, rgba(255, 255, 255, .92) 26%, var(--g-core) 64%, rgba(255, 255, 255, 0) 100%);
+  filter: blur(.6px);
+  box-shadow: 0 0 1.9em var(--g-halo);
+  animation: gift-pulse 3.4s ease-in-out infinite;
+  animation-delay: var(--g-delay, 0s);
+  will-change: transform;
+  transition: transform .3s cubic-bezier(.22, 1, .36, 1), filter .3s ease;
+}
+.gift-tag {
+  position: absolute; left: 50%; top: -.62em;
+  transform: translate(-50%, .14em);
+  font: .20em/1 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  letter-spacing: .16em; white-space: nowrap;
+  color: rgba(236, 244, 255, .92);
+  text-shadow: 0 1px 3px rgba(0, 6, 16, .82), 0 0 9px rgba(0, 6, 16, .45);
+  opacity: 0; pointer-events: none;
+  transition: opacity .22s ease, transform .22s ease;
+}
+.gift.hot .gift-tag { opacity: 1; transform: translate(-50%, 0); }
+.gift.hot .gift-halo { filter: brightness(1.55) blur(7px); }
+.gift.hot .gift-core { transform: scale(1.6); }
+
+/* 已开启的光点：暗下去，但仍然可点（提亮一档，见 HAND-GESTURE §16）
+   回退带：core brightness .78–.86 / halo brightness .58–.66 / spark .18–.22 */
+.gift.opened .gift-core { filter: saturate(.52) brightness(.82); }
+.gift.opened .gift-halo { filter: brightness(.62) saturate(.55) blur(7px); }
+.gift.opened .gift-spark { opacity: .20; }
+
+/* 关窗回弹：只动 transform / opacity，不碰 filter —— 与 .opened 的亮度滤镜互不覆盖，
+   末帧 (scale 1 / opacity .55) 与呼吸动画 0% 完全对齐，撤 class 时不会跳帧 */
+.gift.resettle .gift-halo { animation: gift-resettle-halo .48s cubic-bezier(.22, .9, .3, 1) 1; }
+.gift.resettle .gift-core { animation: gift-resettle-core .48s cubic-bezier(.22, .9, .3, 1) 1; }
+@keyframes gift-resettle-halo {
+  0%   { transform: scale(1);    opacity: .55; }
+  32%  { transform: scale(1.52); opacity: .95; }
+  100% { transform: scale(1);    opacity: .55; }
+}
+@keyframes gift-resettle-core {
+  0%   { transform: scale(1);    }
+  36%  { transform: scale(1.42); }
+  100% { transform: scale(1);    }
+}
+
+/* ---- 开盒：光点绽放 ---- */
+.gift.opening .gift-halo  { animation: gift-burst-halo .72s cubic-bezier(.2, .8, .3, 1) forwards; }
+.gift.opening .gift-core  { animation: gift-burst-core .72s cubic-bezier(.2, .8, .3, 1) forwards; }
+.gift.opening .gift-spark { animation: gift-burst-spark .72s ease-out forwards; }
+
+@keyframes gift-breathe {
+  0%, 100% { transform: scale(1);    opacity: .55; }
+  50%      { transform: scale(1.10); opacity: .95; }
+}
+@keyframes gift-pulse {
+  0%, 100% { transform: scale(1); }
+  50%      { transform: scale(1.08); }
+}
+@keyframes gift-twinkle {
+  0%, 100% { transform: rotate(0deg) scale(.95);  opacity: .26; }
+  50%      { transform: rotate(9deg) scale(1.06); opacity: .60; }
+}
+@keyframes gift-burst-halo {
+  0%   { transform: scale(1);   opacity: .85; }
+  35%  { transform: scale(2.6); opacity: 1; }
+  100% { transform: scale(4.6); opacity: 0; }
+}
+@keyframes gift-burst-core {
+  0%   { transform: scale(1);   opacity: 1; }
+  22%  { transform: scale(3.4); opacity: 1; }
+  100% { transform: scale(.5);  opacity: .26; }
+}
+@keyframes gift-burst-spark {
+  0%   { transform: rotate(0deg) scale(.9);   opacity: .5; }
+  30%  { transform: rotate(18deg) scale(2.2); opacity: 1; }
+  100% { transform: rotate(46deg) scale(3.2); opacity: 0; }
+}
+
+/* ---- 圆圈光标 ---- */
+.gift-cursor {
+  position: fixed; left: 0; top: 0; z-index: 45;
+  width: 30px; height: 30px; border-radius: 50%;
+  border: 1.5px solid rgba(190, 226, 255, .82);
+  box-shadow: 0 0 14px rgba(140, 200, 255, .5), inset 0 0 10px rgba(160, 215, 255, .28);
+  pointer-events: none;
+  opacity: 0;
+  will-change: transform, opacity;
+  transition: opacity .3s ease, border-color .22s ease, box-shadow .22s ease;
+}
+.gift-cursor::after {
+  content: ""; position: absolute; left: 50%; top: 50%;
+  width: 3px; height: 3px; margin: -1.5px 0 0 -1.5px;
+  border-radius: 50%; background: rgba(220, 242, 255, .95);
+}
+.gift-cursor.on { opacity: .88; }
+.gift-cursor.is-gesture { border-color: rgba(150, 214, 255, .96); box-shadow: 0 0 20px rgba(140, 205, 255, .68), inset 0 0 12px rgba(170, 220, 255, .34); }
+.gift-cursor.is-pinch   { border-color: rgba(255, 226, 160, .96); box-shadow: 0 0 20px rgba(255, 206, 132, .7); }
+.gift-cursor.is-hot     { border-color: rgba(255, 214, 150, .98); box-shadow: 0 0 24px rgba(255, 200, 120, .85), inset 0 0 14px rgba(255, 224, 180, .4); }
+
+/* ---- 开盒弹窗 ---- */
+.gift-modal {
+  position: fixed; inset: 0; z-index: 55;
+  display: flex; align-items: center; justify-content: center;
+  padding: 20px;
+  background: rgba(2, 6, 16, .52);
+  -webkit-backdrop-filter: blur(9px); backdrop-filter: blur(9px);
+  opacity: 0; pointer-events: none;
+  transition: opacity .3s ease;
+}
+.gift-modal.open { opacity: 1; pointer-events: auto; }
+.gift-card {
+  position: relative;
+  width: min(430px, 92vw);
+  max-height: 86vh; overflow-y: auto;
+  padding: 22px 24px 20px;
+  border-radius: 22px;
+  background: linear-gradient(155deg, rgba(14, 26, 52, .94), rgba(7, 13, 28, .97));
+  border: 1px solid rgba(170, 215, 255, .22);
+  box-shadow:
+    0 26px 72px rgba(0, 0, 0, .7),
+    0 0 46px rgba(80, 175, 255, .14),
+    inset 0 1px 0 rgba(255, 255, 255, .12);
+  will-change: transform, opacity;
+}
+.gift-card-body { margin-top: 4px; }
+.gift-ph { text-align: center; padding: 10px 4px 6px; }
+.gift-ph-mark {
+  font-size: 30px; line-height: 1; margin-bottom: 14px;
+  color: rgba(255, 214, 150, .85);
+  text-shadow: 0 0 22px rgba(255, 200, 120, .55);
+}
+.gift-ph-line {
+  margin: 0 0 10px;
+  font: 13px/1.8 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  color: rgba(216, 230, 248, .82);
+}
+.gift-ph-code {
+  margin: 0; padding: 9px 11px;
+  border-radius: 9px;
+  background: rgba(140, 190, 255, .07);
+  border: 1px solid rgba(150, 200, 255, .13);
+  font: 11px/1.7 ui-monospace, "SF Mono", Consolas, monospace;
+  color: rgba(170, 206, 245, .74);
+  text-align: left; word-break: break-all;
+  user-select: text;
+}
+</style>
+
+<div class="gift-layer" aria-hidden="true"></div>
+
+<div class="gift-modal" role="dialog" aria-modal="true" aria-labelledby="gift-modal-title" aria-hidden="true">
+  <div class="gift-card">
+    <div class="modal-header">
+      <h2 id="gift-modal-title" class="modal-title">✦ 光点</h2>
+      <button class="modal-close" type="button" aria-label="关闭">&times;</button>
+    </div>
+    <div class="gift-card-body"></div>
+  </div>
+</div>
+
+<script type="module">
+/* 礼盒控制层。对外只暴露 window.LuminaGifts（渲染接口）与 window.__luminaGifts（供 engine 调用的命中判定）。 */
+(function () {
+  "use strict";
+
+  const TREE_BASE_Y = 0.24;
+  const TREE_H = 6.95;
+
+  /* 4 个礼盒：h 是树高归一化（0 底 1 顶），ang 是绕树角度（弧度），错落分布在中上部；
+     size 是基准像素尺寸（相机距离 14.9 时的屏幕尺寸）。 */
+  const SPECS = [
+    { id: "gift-01", h: 0.795, ang: 0.45, size: 52, title: "✦ 光点 No.01" },
+    { id: "gift-02", h: 0.660, ang: 2.15, size: 62, title: "✦ 光点 No.02" },
+    { id: "gift-03", h: 0.520, ang: 3.70, size: 70, title: "✦ 光点 No.03" },
+    { id: "gift-04", h: 0.395, ang: 5.25, size: 64, title: "✦ 光点 No.04" },
+  ];
+
+  const PALETTES = [
+    { core: "#c9b6ff", halo: "rgba(170, 140, 255, .52)" },
+    { core: "#ffe4b0", halo: "rgba(255, 206, 126, .52)" },
+    { core: "#ffc2d8", halo: "rgba(255, 150, 190, .50)" },
+    { core: "#bfe6ff", halo: "rgba(140, 208, 255, .52)" },
+  ];
+
+  const REF_DIST = 14.9;          // camTargetDist 初值，用来把「相机距离」换成「屏幕尺寸」
+  const SENS = 1.8;               // 手势画面 → 屏幕的映射增益
+  const GESTURE_FRESH_MS = 260;   // 指尖数据超过这个时间没更新就退回鼠标模式
+  const SM_MAX_FRAMES = 600;
+  const reduceMotion = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+  const smoothstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+
+  let engine = null;
+  let layer = null, modalEl = null, cardEl = null, titleEl = null, bodyEl = null, cursorEl = null;
+  let items = [];
+  let rafId = 0, lastT = 0, bootFrames = 0;
+  let activeGift = -1;
+  let renderer = defaultRenderer;
+  let wasPinching = false;
+
+  /* ---------------- 捏取消费状态机 ----------------
+     一次物理捏合 = 一个上升沿。只有「按下」那一刻算数，按住多久都只消费一次；
+     松手（pinch 变 false）才重新武装。三道闸挡误触：
+       ① 去抖间隔 260 ms —— 检测抖动/连捏不重复触发
+       ② 动画期闸 —— 开盖 620 ms、关窗 330 ms、弹窗展开 620 ms 期间到达的边沿直接丢弃
+       ③ 命中失败不重试 —— triggerAt 没打中光点就结束这次捏合，等下一次松手 */
+  const PINCH_DEBOUNCE_MS = 260;
+  let pinchEdgeAt = 0;          // 上一次被接受的捏取边沿时刻
+  let openInFlight = false;     // 开盖动画进行中
+  let modalClosing = false;     // 关窗收缩动画进行中
+  let modalEntering = false;    // 弹窗展开动画进行中
+  let modalEnterTimer = 0;
+  let lastPinchAction = "idle"; // idle | open | open:miss | close | drop:busy | drop:debounce
+
+  const cur = { x: 0, y: 0, tx: 0, ty: 0, has: false, overUi: false, mode: "mouse", hot: -1 };
+  const mouse = { x: 0, y: 0, has: false };
+
+  /* ---------------- 占位内容渲染器（可整体替换） ---------------- */
+  function defaultRenderer(spec, body) {
+    body.innerHTML =
+      '<div class="gift-ph">' +
+        '<div class="gift-ph-mark">✦</div>' +
+        '<p class="gift-ph-line">这里以后放 ' + spec.id + ' 里的内容。</p>' +
+        '<p class="gift-ph-code">LuminaGifts.setContentRenderer(function (gift, el) {\n  el.innerHTML = "...";\n});</p>' +
+      '</div>';
+  }
+
+  /* ---------------- 投影：世界坐标 → 屏幕像素 ---------------- */
+  const _p = { x: 0, y: 0, w: 0 };
+  function project(x, y, z) {
+    const m = engine.viewProjMat;
+    if (!m) return null;
+    const w = m[3] * x + m[7] * y + m[11] * z + m[15];
+    if (!(w > 0.05)) return null;
+    const cx = m[0] * x + m[4] * y + m[8] * z + m[12];
+    const cy = m[1] * x + m[5] * y + m[9] * z + m[13];
+    _p.x = (cx / w * 0.5 + 0.5) * window.innerWidth;
+    _p.y = (1 - (cy / w * 0.5 + 0.5)) * window.innerHeight;
+    _p.w = w;
+    return _p;
+  }
+
+  /* ---------------- 构建 DOM ---------------- */
+  function build() {
+    layer = document.querySelector(".gift-layer");
+    modalEl = document.querySelector(".gift-modal");
+    cardEl = modalEl.querySelector(".gift-card");
+    titleEl = modalEl.querySelector(".modal-title");
+    bodyEl = modalEl.querySelector(".gift-card-body");
+
+    items = SPECS.map((spec, i) => {
+      const pal = PALETTES[i % PALETTES.length];
+      const el = document.createElement("div");
+      el.className = "gift";
+      el.dataset.id = spec.id;
+      el.style.setProperty("--g-core", pal.core);
+      el.style.setProperty("--g-halo", pal.halo);
+      el.style.setProperty("--g-delay", (i * 0.73).toFixed(2) + "s");   // 错相位，四个光点不同步呼吸
+      el.style.setProperty("--g-dur", (4.2 + i * 0.35).toFixed(2) + "s");
+      el.innerHTML =
+        '<div class="gift-halo"></div>' +
+        '<div class="gift-spark"></div>' +
+        '<div class="gift-core"></div>' +
+        '<div class="gift-tag">' + spec.title.replace("✦ ", "") + '</div>';
+      layer.appendChild(el);
+      return { spec, el, sx: 0, sy: 0, size: 0, w: 0, hitR: 24, visible: false, opened: false, phase: i * 1.7 };
+    });
+
+    cursorEl = document.createElement("div");
+    cursorEl.className = "gift-cursor";
+    document.body.appendChild(cursorEl);
+
+    modalEl.querySelector(".modal-close").addEventListener("click", closeModal);
+    modalEl.addEventListener("pointerdown", (e) => {
+      if (e.target === modalEl) closeModal();
+    });
+  }
+
+  /* ---------------- 每帧：投影礼盒 ---------------- */
+  function updateGifts(t) {
+    const rot = (engine.time || 0) * (engine.ignited ? 0.115 : 0.045);   // 必须与 treeRot 同值
+    const fadeIn = smoothstep(3.0, 5.0, engine.seqTime || 0);
+    const scatter = 1 - clamp(engine.scatterVal || 0, 0, 1) * 0.85;
+    const baseOp = fadeIn * scatter;
+
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      const spec = it.spec;
+      const ang = spec.ang + rot;
+
+      const ring = engine._treeOuterRadius(spec.h, ang) * 1.22 + 0.10;   // 挂在树体外沿，不压树身
+      const wx = Math.cos(ang) * ring;
+      const wz = Math.sin(ang) * ring;
+      const wy = TREE_BASE_Y + spec.h * TREE_H;
+
+      const p = project(wx, wy, wz);
+      if (!p) { it.visible = false; it.el.style.opacity = "0"; continue; }
+
+      const size = clamp(spec.size * (REF_DIST / p.w), 20, 96);
+      const depthOp = clamp(1.42 - (p.w - 9.5) * 0.055, 0.5, 1);
+      const op = baseOp * depthOp;
+      const bob = Math.sin(t * 0.85 + it.phase) * (size * 0.045);
+
+      it.sx = p.x; it.sy = p.y + bob; it.size = size; it.w = p.w;
+      it.hitR = Math.max(22, size * 0.62);
+      it.visible = op > 0.02;
+
+      it.el.style.transform = "translate3d(" + p.x.toFixed(2) + "px," + (p.y + bob).toFixed(2) + "px,0) scale(" + (size / 100).toFixed(4) + ")";
+      it.el.style.opacity = it.visible ? op.toFixed(3) : "0";
+      it.el.style.zIndex = String(Math.round(2000 - p.w * 40));
+    }
+  }
+
+  /* ---------------- 命中判定 ---------------- */
+  function pickGift(x, y, pad) {
+    pad = pad || 0;
+    let best = -1, bestW = Infinity;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (!it.visible) continue;
+      if (Math.hypot(x - it.sx, y - it.sy) > it.hitR + pad) continue;
+      if (it.w < bestW) { bestW = it.w; best = i; }   // w 越小越近，重叠时取近的
+    }
+    return best;
+  }
+
+  /* ---------------- 开盖 → 弹窗 ---------------- */
+  function openGift(i) {
+    const it = items[i];
+    if (!it) return false;
+    if (it.opened) { showModal(i); return true; }
+    it.opened = true;
+
+    if (reduceMotion) {
+      it.el.classList.add("opened");
+      showModal(i);
+      return true;
+    }
+
+    it.el.classList.add("opening");
+    openInFlight = true;                       // 620 ms 内的捏取不参与判定
+    window.setTimeout(function () {
+      openInFlight = false;
+      it.el.classList.remove("opening");
+      it.el.classList.add("opened");
+      showModal(i);
+    }, 620);
+    return true;
+  }
+
+  function showModal(i) {
+    const it = items[i];
+    if (!it) return;
+    activeGift = i;
+
+    titleEl.textContent = it.spec.title;
+    bodyEl.innerHTML = "";
+    try { renderer(it.spec, bodyEl, api); }
+    catch (err) { bodyEl.textContent = "内容渲染失败：" + err.message; }
+
+    modalEl.classList.add("open");
+    modalEl.setAttribute("aria-hidden", "false");
+    /* 展开动画期间到达的捏取大概率是「开盒那一下」的余波，丢弃以免刚开就被关掉 */
+    modalEntering = true;
+    window.clearTimeout(modalEnterTimer);
+    modalEnterTimer = window.setTimeout(function () { modalEntering = false; }, reduceMotion ? 40 : 620);
+
+    /* 从礼盒位置渐放大展开：把卡片中心平移到礼盒处并缩到 5%，再回到居中放大 */
+    const dx = it.sx - window.innerWidth / 2;
+    const dy = it.sy - window.innerHeight / 2;
+    cardEl.getAnimations().forEach(function (a) { a.cancel(); });
+    cardEl.animate([
+      { transform: "translate(" + dx + "px," + dy + "px) scale(.05)", opacity: 0, filter: "blur(6px)" },
+      { transform: "translate(0px,0px) scale(.94)", opacity: 1, filter: "blur(0px)", offset: 0.74 },
+      { transform: "translate(0px,0px) scale(1)", opacity: 1, filter: "blur(0px)" },
+    ], { duration: reduceMotion ? 1 : 560, easing: "cubic-bezier(.16,1,.24,1)" });
+  }
+
+  function closeModal(source) {
+    /* source: "gesture" | "mouse" | "key"；按钮 / 遮罩点击直接把事件对象传进来，忽略即可 */
+    if (source && typeof source !== "string") source = "pointer";
+    if (!modalEl.classList.contains("open") || modalClosing) return;
+    modalClosing = true;
+    const it = items[activeGift];
+    const dx = it ? it.sx - window.innerWidth / 2 : 0;
+    const dy = it ? it.sy - window.innerHeight / 2 : 0;
+
+    const a = cardEl.animate([
+      { transform: "translate(0px,0px) scale(1)", opacity: 1, filter: "blur(0px)" },
+      { transform: "translate(" + dx + "px," + dy + "px) scale(.06)", opacity: 0, filter: "blur(4px)" },
+    ], { duration: reduceMotion ? 1 : 330, easing: "cubic-bezier(.4,0,.7,.35)", fill: "forwards" });
+    a.onfinish = function () {
+      modalEl.classList.remove("open");
+      modalEl.setAttribute("aria-hidden", "true");
+      a.cancel();
+      modalClosing = false;
+      resettle(it);                            // 落点回弹：告诉用户「关掉的正是这颗」
+    };
+    activeGift = -1;
+  }
+
+  /* 关窗回弹：光点轻亮一下（0.48 s），强度只比呼吸态高一点点，保持原配色 */
+  function resettle(it) {
+    if (!it || !it.el || reduceMotion) return;
+    it.el.classList.remove("resettle");
+    void it.el.offsetWidth;                    // 强制回流，连点两次也能重播
+    it.el.classList.add("resettle");
+    window.clearTimeout(it.resettleTimer);
+    it.resettleTimer = window.setTimeout(function () { it.el.classList.remove("resettle"); }, 480);
+  }
+
+  /* ---------------- 统一触发入口：鼠标点击与手势捏取共用 ---------------- */
+  function triggerAt(x, y, source) {
+    /* 手势命中要比鼠标宽容得多：指尖定位精度天生差一个量级，检测只有 12–15 Hz，
+       而且树在慢慢自转、光点是个移动靶。实测 hitR 只有 22–43 px —— 鼠标够用，捏取十次miss八次。 */
+    const pad = source === "gesture" ? 58 : 0;
+    const i = pickGift(x, y, pad);
+    if (i < 0) return false;
+    openGift(i);
+    return true;
+  }
+
+  /* engine 的 onUp 调这个：命中就吃掉这次点击，不再触发树的涟漪或天空烟花 */
+  function consumeClick(x, y) {
+    if (modalEl && modalEl.classList.contains("open")) return false;
+    return triggerAt(x, y, "mouse");
+  }
+
+  /* ---------------- 每帧：光标 ---------------- */
+  function updateCursor(dt) {
+    const g = window.__luminaGesture;
+    let mode = "mouse";
+    let gx = 0, gy = 0, pinch = false;
+
+    if (g && g.active && performance.now() - g.ts <= GESTURE_FRESH_MS) {
+      mode = "gesture";
+      gx = clamp(window.innerWidth * (0.5 + (g.nx - 0.5) * SENS), 6, window.innerWidth - 6);
+      gy = clamp(window.innerHeight * (0.5 + (g.ny - 0.5) * SENS), 6, window.innerHeight - 6);
+      pinch = !!g.pinching;
+    }
+
+    if (mode === "gesture") {
+      cur.tx = gx; cur.ty = gy;
+      if (!cur.has) { cur.x = gx; cur.y = gy; cur.has = true; }
+    } else if (mouse.has) {
+      cur.tx = mouse.x; cur.ty = mouse.y;
+      if (!cur.has) { cur.x = mouse.x; cur.y = mouse.y; cur.has = true; }
+    }
+
+    // rAF 插值：手势数据只有 12–15 Hz，直接跟随会一顿一顿；鼠标也给一点点跟随感
+    const k = 1 - Math.exp(-dt * (mode === "gesture" ? 13 : 22));
+    cur.x += (cur.tx - cur.x) * k;
+    cur.y += (cur.ty - cur.y) * k;
+    cur.mode = mode;
+
+    /* 捏取上升沿 → 开盒 / 关盒。弹窗开着时同一个手势用来关闭，构成闭环；
+       同一次捏合不会既开又关——弹窗出现时手还捏着，pinch 仍为真，没有新的上升沿。 */
+    if (pinch && !wasPinching) {
+      const t = performance.now();
+      const modalOpen = modalEl.classList.contains("open");
+      if (openInFlight || modalClosing || modalEntering) {
+        lastPinchAction = "drop:busy";            // 动画没结束，这一次捏合不算
+      } else if (t - pinchEdgeAt < PINCH_DEBOUNCE_MS) {
+        lastPinchAction = "drop:debounce";        // 与上一次太近，按抖动处理
+      } else {
+        pinchEdgeAt = t;
+        if (modalOpen) {
+          closeModal("gesture");
+          lastPinchAction = "close";
+        } else {
+          lastPinchAction = triggerAt(cur.tx, cur.ty, "gesture") ? "open" : "open:miss";
+        }
+      }
+    }
+    wasPinching = pinch;
+
+    const hot = pickGift(cur.x, cur.y, mode === "gesture" ? 40 : 0);   // 手势模式提前 40 px 高亮 = 瞄准提示
+    cur.hot = hot;
+
+    // 礼盒高亮
+    for (let i = 0; i < items.length; i++) {
+      items[i].el.classList.toggle("hot", i === hot && !modalEl.classList.contains("open"));
+    }
+
+    if (!cursorEl) return;
+    const visible = cur.has && !cur.overUi && !modalEl.classList.contains("open");
+    cursorEl.classList.toggle("on", visible);
+    cursorEl.classList.toggle("is-gesture", mode === "gesture");
+    cursorEl.classList.toggle("is-pinch", pinch);
+    cursorEl.classList.toggle("is-hot", hot >= 0);
+
+    let s = mode === "gesture" ? 1.12 : 0.92;
+    if (pinch) s *= 0.66; else if (hot >= 0) s *= 1.34;
+    cursorEl.style.transform =
+      "translate3d(" + cur.x.toFixed(2) + "px," + cur.y.toFixed(2) + "px,0) translate(-50%,-50%) scale(" + s.toFixed(3) + ")";
+  }
+
+  /* ---------------- 主循环 ---------------- */
+  function loop() {
+    rafId = requestAnimationFrame(loop);
+    const now = performance.now();
+    const dt = Math.min(0.05, (now - lastT) / 1000 || 0.016);
+    lastT = now;
+    if (!engine) return;
+    updateGifts(now / 1000);
+    updateCursor(dt);
+  }
+
+  /* ---------------- 输入 ---------------- */
+  function bindInput() {
+    window.addEventListener("pointermove", function (e) {
+      if (e.pointerType === "touch") return;
+      mouse.x = e.clientX; mouse.y = e.clientY; mouse.has = true;
+      const t = e.target;
+      cur.overUi = !!(t && t.closest && t.closest(".hud-controls, .gesture-stack, .modal-backdrop, .gift-modal"));
+    }, { passive: true });
+
+    window.addEventListener("pointerleave", function () { mouse.has = false; });
+    window.addEventListener("blur", function () { mouse.has = false; });
+
+    window.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && modalEl && modalEl.classList.contains("open")) {
+        closeModal("key");
+        e.stopPropagation();
+        e.preventDefault();
+      }
+    }, true);
+  }
+
+  /* ---------------- 对外接口 ---------------- */
+  const api = {
+    version: 1,
+    /* 替换弹窗内容：(gift, bodyEl, api) => void */
+    setContentRenderer: function (fn) { if (typeof fn === "function") renderer = fn; },
+    /* 直接开第 i 个礼盒（0 起） */
+    open: function (i) { return openGift(i | 0); },
+    close: closeModal,
+    /* 坐标触发，返回是否命中礼盒 */
+    triggerAt: triggerAt,
+    hitTest: function (x, y) { return pickGift(x, y) >= 0; },
+    /* 捏取消费状态机快照（调试 / 测试页用） */
+    state: function () {
+      return {
+        pinch: wasPinching, action: lastPinchAction, edgeAt: pinchEdgeAt,
+        modalOpen: modalEl.classList.contains("open"),
+        modalClosing: modalClosing, modalEntering: modalEntering, openInFlight: openInFlight,
+        activeGift: activeGift,
+      };
+    },
+    /* 礼盒清单（只读快照） */
+    list: function () {
+      return items.map(function (it, i) {
+        return { index: i, id: it.spec.id, title: it.spec.title, opened: it.opened, visible: it.visible };
+      });
+    },
+    /* 改标题 */
+    setTitle: function (i, text) { if (items[i]) { items[i].spec.title = text; titleEl.textContent = text; } },
+    /* 内部：给 engine 的 onUp 用 */
+    consumeClick: consumeClick,
+    /* 光标开关（null = 跟随手势/鼠标自动） */
+    setCursorVisible: function (v) { if (cursorEl) cursorEl.classList.toggle("on", !!v); },
+    _debug: function () {
+      return { items: items.map(function (it) { return { sx: it.sx, sy: it.sy, size: it.size, w: it.w, visible: it.visible, opened: it.opened }; }), cur: cur, mode: cur.mode };
+    },
+  };
+  window.LuminaGifts = api;
+  window.__luminaGifts = api;
+
+  /* ---------------- 启动：等 engine 就绪 ---------------- */
+  function boot() {
+    engine = window.__lumina && window.__lumina.engine;
+    if (!engine) {
+      if (++bootFrames > SM_MAX_FRAMES) return;
+      requestAnimationFrame(boot);
+      return;
+    }
+    build();
+    bindInput();
+    lastT = performance.now();
+    loop();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot, { once: true });
+  } else {
+    boot();
+  }
+})();
 </script>
 </body>
 </html>
