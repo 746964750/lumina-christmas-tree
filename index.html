@@ -4744,5 +4744,454 @@ window.LuminaEngine = (function () {
 })();
 
 </script>
+
+<!-- ==== Hand Gesture Control (optional, off by default) ==== -->
+<script type="module">
+/* 摄像头手势控制：张开手掌点亮/齐射 · 握拳星爆 · 剪刀手换主题 · 手掌横移转树 · 前后推拉变焦。
+   默认完全关闭，不点击「手势」按钮不会加载任何模型、也不会申请摄像头权限。 */
+
+const CDN   = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+const MODEL = "./models/hand_landmarker.task";   // 自托管：官方 storage.googleapis.com 在部分网络不可达
+
+const CONFIG = {
+  video: { width: 640, height: 360 },
+  detectIntervalMs: 66,          // 15 Hz，够手势用，又不和渲染抢 GPU
+  smoothing: 0.3,                // 手掌中心 / 尺度的 EMA
+  yawGain: 0.0052,               // 与 pointermove 同系数，手感一致
+  pitchGain: 0.0032,
+  distGain: 9.0,
+  pitchClamp: [-0.18, 0.34],
+  distClamp: [9.8, 21.0],        // 与 wheel 的 clamp 完全一致
+  pushSpeed: 0.25,               // palmScale 变化率阈值 /s
+};
+
+/* ---------------- 预览窗样式（首次启用时注入一次） ---------------- */
+const PREVIEW_CSS = `
+.gesture-preview {
+  position: fixed; left: 20px; bottom: var(--gp-bottom, 52px); z-index: 21;
+  width: 200px; aspect-ratio: 16 / 9;
+  border-radius: 10px; overflow: hidden;
+  background: rgba(4, 10, 24, 0.55);
+  border: 1px solid rgba(180, 215, 255, 0.18);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.42);
+  -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+  transition: width .28s cubic-bezier(.22,1,.36,1), height .28s cubic-bezier(.22,1,.36,1),
+              opacity .55s cubic-bezier(.22,1,.36,1), transform .55s cubic-bezier(.22,1,.36,1);
+}
+.gesture-preview .gp-video,
+.gesture-preview .gp-canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.gesture-preview .gp-video { object-fit: cover; transform: scaleX(-1); opacity: .72; }
+.gesture-preview .gp-meta {
+  position: absolute; left: 0; right: 0; bottom: 0;
+  display: flex; align-items: center; gap: 6px; padding: 3px 7px;
+  font: 10px/1.4 ui-monospace, "SF Mono", Consolas, monospace; letter-spacing: .04em;
+  color: rgba(218,232,252,.8);
+  background: linear-gradient(to top, rgba(2,6,16,.82), rgba(2,6,16,0));
+}
+.gp-meta .gp-name { font-weight: 600; color: rgba(236,246,255,.9); }
+.gp-meta .gp-name.hit { color: #7cffd8; }
+.gp-meta .gp-mask { color: rgba(124,255,216,.85); }
+.gp-meta .gp-fps { margin-left: auto; color: rgba(218,232,252,.45); }
+.gesture-preview .gp-toggle {
+  position: absolute; top: 4px; right: 4px; width: 18px; height: 18px; padding: 0;
+  display: grid; place-items: center; border-radius: 50%; cursor: pointer;
+  font-size: 12px; line-height: 1;
+  border: 1px solid rgba(200,224,255,.22); background: rgba(4,10,24,.66); color: rgba(218,232,252,.75);
+  transition: transform .28s, background .2s, color .2s;
+}
+.gesture-preview .gp-toggle:hover { background: rgba(24,44,80,.8); color: #fff; }
+.gesture-preview.collapsed { width: 44px; height: 44px; aspect-ratio: auto; }
+.gesture-preview.collapsed .gp-video,
+.gesture-preview.collapsed .gp-canvas,
+.gesture-preview.collapsed .gp-meta { opacity: 0; pointer-events: none; }
+.gesture-preview.collapsed .gp-toggle { top: 50%; right: 50%; transform: translate(50%,-50%) rotate(180deg); }
+@media (max-width: 640px) { .gesture-preview { width: 132px; } }
+
+.pill-btn[data-state="loading"] { opacity: .55; pointer-events: none; }
+
+.gesture-toast {
+  position: fixed; top: 50%; left: 50%; transform: translate(-50%, -46%);
+  z-index: 60; max-width: min(430px, 86vw); padding: 12px 18px;
+  border-radius: 12px; text-align: center;
+  background: rgba(20, 8, 14, 0.86);
+  border: 1px solid rgba(255, 150, 160, 0.3);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+  color: rgba(255, 228, 230, 0.94);
+  font: 12px/1.6 ui-monospace, "SF Mono", Consolas, monospace; letter-spacing: .02em;
+  -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+  opacity: 0; transition: opacity .3s, transform .3s;
+}
+.gesture-toast.show { opacity: 1; transform: translate(-50%, -50%); }
+`;
+
+let cssInjected = false;
+function ensureCss() {
+  if (cssInjected) return;
+  cssInjected = true;
+  const el = document.createElement("style");
+  el.id = "gesture-style";
+  el.textContent = PREVIEW_CSS;
+  document.head.appendChild(el);
+}
+
+function toast(msg) {
+  ensureCss();
+  const el = document.createElement("div");
+  el.className = "gesture-toast hud-layer";
+  el.textContent = msg;
+  document.body.appendChild(el);
+  requestAnimationFrame(() => el.classList.add("show"));
+  setTimeout(() => el.remove(), 3600);
+}
+
+/* ---------------- 21 点骨架连接表 ---------------- */
+const HAND_CONNECTIONS = [
+  [0,1],[1,2],[2,3],[3,4],
+  [0,5],[5,6],[6,7],[7,8],
+  [5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],
+  [13,17],[17,18],[18,19],[19,20],
+  [0,17],
+];
+const TIPS = [4, 8, 12, 16, 20];
+const HIT_MS = { open_palm: 1200, fist: 1200, peace: 2000 };   // 高亮时长 = 对应冷却窗口
+const GESTURE_LABEL = {
+  open_palm: "张开手掌 · 点亮 / 齐射",
+  fist:      "握拳 · 星爆",
+  peace:     "剪刀手 · 换主题",
+};
+
+/* ---------------- 左下角预览窗 ---------------- */
+/* 取图例与控制栏里「顶边到视口底」更大的那个再留 8px。
+   窄屏下控制栏会横成两行（实测 568×66），只盯图例必然压住按钮。 */
+function syncHudOffset() {
+  const vh = window.innerHeight;
+  let clear = 46;
+  for (const sel of [".hud-bottom-left", ".hud-controls"]) {
+    const el = document.querySelector(sel);
+    if (!el) continue;
+    const r = el.getBoundingClientRect();
+    if (!r.height) continue;                       // 窄屏下图例是 display:none
+    clear = Math.max(clear, vh - r.top);
+  }
+  clear = Math.min(clear, vh * 0.55);              // 极矮屏保护
+  document.documentElement.style.setProperty("--gp-bottom", Math.round(clear + 8) + "px");
+}
+
+class Preview {
+  constructor() {
+    ensureCss();
+
+    const root = document.createElement("div");
+    root.className = "gesture-preview hud-layer";   // hud-layer → 自动跟随 H 键纯净模式
+    root.innerHTML = [
+      '<video class="gp-video" muted playsinline></video>',
+      '<canvas class="gp-canvas" width="400" height="225"></canvas>',
+      '<button class="gp-toggle" type="button" title="收起 / 展开预览">−</button>',
+      '<div class="gp-meta"><b class="gp-name">未检测到手</b>' +
+        '<span class="gp-mask"></span><span class="gp-fps"></span></div>',
+    ].join("");
+    document.body.appendChild(root);
+
+    this.root   = root;
+    this.video  = root.querySelector(".gp-video");
+    this.canvas = root.querySelector(".gp-canvas");
+    this.ctx    = this.canvas.getContext("2d");
+    this.nameEl = root.querySelector(".gp-name");
+    this.maskEl = root.querySelector(".gp-mask");
+    this.fpsEl  = root.querySelector(".gp-fps");
+    this.hitUntil = 0;
+
+    // 二级开关：只收起画面，检测继续跑（不销毁 <video>，否则摄像头会重新闪灯）
+    root.querySelector(".gp-toggle").addEventListener("click", (e) => {
+      e.stopPropagation();
+      root.classList.toggle("collapsed");
+    });
+
+    // 预览窗内指针事件不冒泡，避免穿透到 3D 场景触发相机拖拽
+    for (const type of ["pointerdown", "pointermove", "pointerup", "wheel", "click"]) {
+      root.addEventListener(type, (e) => e.stopPropagation());
+    }
+  }
+
+  reset() {
+    this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    if (this.nameEl.textContent !== "未检测到手") this.nameEl.textContent = "未检测到手";
+    this.nameEl.classList.remove("hit");
+    this.maskEl.textContent = "";
+  }
+
+  draw(lm, mask, gesture, fps, now) {
+    const { ctx, canvas } = this;
+    const W = canvas.width, H = canvas.height;
+    ctx.clearRect(0, 0, W, H);
+
+    // video 用 CSS scaleX(-1) 镜像显示，骨架在同一坐标系里翻转 x，二者严丝合缝
+    const mx = (p) => (1 - p.x) * W;
+    const my = (p) => p.y * H;
+
+    ctx.lineCap = "round";
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = "rgba(150, 220, 255, 0.9)";
+    ctx.beginPath();
+    for (const [a, b] of HAND_CONNECTIONS) {
+      ctx.moveTo(mx(lm[a]), my(lm[a]));
+      ctx.lineTo(mx(lm[b]), my(lm[b]));
+    }
+    ctx.stroke();
+
+    for (let i = 0; i < lm.length; i++) {
+      ctx.beginPath();
+      ctx.arc(mx(lm[i]), my(lm[i]), TIPS.includes(i) ? 6.5 : 4, 0, Math.PI * 2);
+      ctx.fillStyle = TIPS.includes(i) ? "rgba(120,255,216,1)" : "#fff";
+      ctx.fill();
+    }
+
+    if (gesture) this.hitUntil = now + (HIT_MS[gesture] ?? 1200);
+    const name = gesture ? GESTURE_LABEL[gesture] : "追踪中 · 横移转树 / 推拉变焦";
+    if (this.nameEl.textContent !== name) this.nameEl.textContent = name;
+    this.nameEl.classList.toggle("hit", now < this.hitUntil);
+    this.maskEl.textContent = mask || "";
+    this.fpsEl.textContent  = fps ? fps + " fps" : "";
+  }
+
+  destroy() {
+    this.root.remove();
+  }
+}
+
+/* ---------------- 手势判定 ---------------- */
+class GestureClassifier {
+  constructor() {
+    this.prev = null;               // {t, cx, scale}
+    this.smoothScale = 0;
+    this.hold = { fist: 0, peace: 0 };
+    this.cooldown = { palm: 0, fist: 0, peace: 0 };   // 记录「下次可触发时刻」
+    this.emaCx = null;
+    this.latch = "";                // 当前已触发过的手势，用于边沿检测
+  }
+
+  /* 关键点坐标是「x 除以宽、y 除以高」的归一化值，两者量纲不同。
+     16:9 画面里水平距离被压缩到 0.56 倍，直接用 x/y 算欧氏距离会把横向张开的
+     拇指判成收起。所以所有几何量都先在等比坐标系里算：x 乘以宽高比。 */
+  static AR = 16 / 9;
+
+  static dist(a, b) {
+    const dx = (a.x - b.x) * GestureClassifier.AR;
+    const dy = a.y - b.y;
+    return Math.hypot(dx, dy);
+  }
+
+  // 返回 5 bit 手指掩码，顺序 拇指/食指/中指/无名/小指，1 = 伸直
+  static fingersUp(lm, palmScale) {
+    const AR = GestureClassifier.AR;
+    const bits = [];
+    bits.push(GestureClassifier.dist(lm[4], lm[17]) > palmScale * 1.05 ? 1 : 0);  // 拇指
+    for (const [mcp, pip, tip] of [[5,6,8],[9,10,12],[13,14,16],[17,18,20]]) {    // 四指
+      const a = { x: (lm[tip].x - lm[mcp].x) * AR, y: lm[tip].y - lm[mcp].y };
+      const b = { x: (lm[pip].x - lm[mcp].x) * AR, y: lm[pip].y - lm[mcp].y };
+      const dot = a.x * b.x + a.y * b.y;
+      const lTip = Math.hypot(a.x, a.y), lPip = Math.hypot(b.x, b.y);
+      bits.push(dot > 0 && lTip > lPip * 1.05 ? 1 : 0);
+    }
+    return bits.join("");           // 例如 "11111"
+  }
+
+  classify(lm, now) {
+    const palmScale = GestureClassifier.dist(lm[0], lm[9]) || 1e-6;
+    const cx = (lm[0].x + lm[5].x + lm[9].x + lm[13].x + lm[17].x) / 5;
+    const mask = GestureClassifier.fingersUp(lm, palmScale);
+    const out = { yaw: 0, pitch: 0, dist: 0, event: null, mask };
+
+    this.emaCx = this.emaCx === null ? cx : this.emaCx + (cx - this.emaCx) * CONFIG.smoothing;
+    this.smoothScale = this.smoothScale
+      ? this.smoothScale + (palmScale - this.smoothScale) * CONFIG.smoothing
+      : palmScale;
+
+    if (this.prev) {
+      const dt = Math.max(1e-3, (now - this.prev.t) / 1000);
+      const vx = (this.emaCx - this.prev.cx) / dt;
+      const vs = (this.smoothScale - this.prev.scale) / (dt * this.prev.scale || 1);
+      out.yaw = -vx * CONFIG.yawGain * dt * 60;              // 镜像：手向右移 = 树向右转
+      if (Math.abs(vs) > CONFIG.pushSpeed) {
+        out.dist = -vs * CONFIG.distGain * dt;               // 推近摄像头 = 镜头拉近（dist 减小）
+      }
+    }
+    this.prev = { t: now, cx: this.emaCx, scale: this.smoothScale };
+
+    // 冷却：只在「已过期」时清位，绝不能反过来（否则每帧重新武装，手势会连发）
+    const cd = this.cooldown;
+    for (const k in cd) if (cd[k] && cd[k] <= now) cd[k] = 0;
+
+    /* 只认四指，拇指不参与判定。握拳时拇指贴在掌侧的位置因人而异，
+       实测 dist(4,17)/palmScale 在 0.96 上下浮动（阈值 1.05），握得稍松就掉到 1.0 以上，
+       mask 变成 "10000" 而永不等于 "00000"——这是「握拳没反应」的真正原因。 */
+    const four = mask.slice(1);
+
+    this.hold.fist  = four === "0000" ? this.hold.fist + 1 : 0;    // ≈270 ms @15 Hz
+    this.hold.peace = four === "1100" ? this.hold.peace + 1 : 0;   // ≈400 ms @15 Hz
+
+    let gesture = null;
+    if (four === "1111") gesture = "open_palm";
+    else if (this.hold.fist >= 4) gesture = "fist";
+    else if (this.hold.peace >= 6) gesture = "peace";
+
+    // 边沿触发：同一手势持续保持只执行一次，换手形或手离开画面后才重新武装。
+    // 只靠冷却挡不住连续性——张开手掌保持 10 秒会连打 8 次齐射，粒子堆到 5 万帧率腰斩。
+    if (gesture && gesture !== this.latch && now > cd[gesture === "peace" ? "peace" : gesture === "fist" ? "fist" : "palm"]) {
+      out.event = gesture;
+      cd[gesture === "peace" ? "peace" : gesture === "fist" ? "fist" : "palm"] = now + (HIT_MS[gesture] || 1200);
+      this.latch = gesture;
+      /* 这里刻意不清零 hold：一旦清零，下一帧 hold 就掉到阈值以下，
+         gesture 变回 null 触发下面的重新武装，latch 形同虚设——
+         冷却一到期就再触发一次，保持握拳会每 1.2 秒开关一次星爆。 */
+    } else if (!gesture) {
+      this.latch = "";                                             // 手离开该手势 → 重新武装
+    }
+    return out;
+  }
+}
+
+/* ---------------- 写入 engine（第二个写入者，不接管渲染循环） ---------------- */
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+
+function bind(engine, g) {
+  if (!engine) return;
+  if (g.yaw)  engine.camTargetYaw -= g.yaw;
+  if (g.dist) engine.camTargetDist = clamp(
+    engine.camTargetDist + g.dist, CONFIG.distClamp[0], CONFIG.distClamp[1]);
+
+  switch (g.event) {
+    case "open_palm": engine.ignited ? engine.launchGrandSalvo() : engine.ignite(); break;
+    case "fist":      engine.toggleScatter();  break;
+    case "peace":     engine.cycleTheme();     break;
+  }
+}
+
+/* ---------------- 生命周期 ---------------- */
+let stream = null, landmarker = null, preview = null;
+let rafId = 0, lastDetect = 0, busy = false;
+let frames = 0, fpsAt = 0, fps = 0, fontsHooked = false;
+const clf = new GestureClassifier();
+
+async function start() {
+  if (stream) return;
+
+  const t0 = performance.now();
+  const { FilesetResolver, HandLandmarker } = await import(CDN + "/vision_bundle.mjs");
+  const vision = await FilesetResolver.forVisionTasks(CDN + "/wasm");
+  landmarker = await HandLandmarker.createFromOptions(vision, {
+    baseOptions: { modelAssetPath: MODEL, delegate: "GPU" },
+    runningMode: "VIDEO",
+    numHands: 1,
+    minHandDetectionConfidence: 0.6,
+    minTrackingConfidence: 0.6,
+  });
+  console.info("[gesture] 模型就绪 " + Math.round(performance.now() - t0) + " ms");
+
+  syncHudOffset();
+  window.addEventListener("resize", syncHudOffset);
+  if (!fontsHooked && document.fonts) { fontsHooked = true; document.fonts.ready.then(syncHudOffset); }
+
+  preview = new Preview();
+  stream = await navigator.mediaDevices.getUserMedia({ video: CONFIG.video, audio: false });
+  preview.video.srcObject = stream;
+  await preview.video.play();
+
+  const loop = () => {
+    rafId = requestAnimationFrame(loop);
+    if (!landmarker || !preview || preview.video.readyState < 2 || busy) return;
+
+    const now = performance.now();
+    if (now - lastDetect < CONFIG.detectIntervalMs) return;
+    lastDetect = now;
+
+    let res;
+    busy = true;
+    try { res = landmarker.detectForVideo(preview.video, now); }
+    finally { busy = false; }
+
+    frames++;
+    if (now - fpsAt > 1000) { fps = Math.round(frames * 1000 / (now - fpsAt)); frames = 0; fpsAt = now; }
+
+    if (!res || !res.landmarks || !res.landmarks.length) {
+      clf.prev = null; clf.emaCx = null; clf.latch = ""; preview.reset(); return;
+    }
+
+    const lm = res.landmarks[0];
+    GestureClassifier.AR = (preview.video.videoWidth / preview.video.videoHeight) || (16 / 9);
+    const g = clf.classify(lm, now);
+    preview.draw(lm, g.mask, g.event, fps, now);   // 调试画面永远先更新
+    bind(window.__lumina && window.__lumina.engine, g);
+  };
+  loop();
+}
+
+async function stop() {
+  cancelAnimationFrame(rafId); rafId = 0;
+  window.removeEventListener("resize", syncHudOffset);
+  if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
+  if (preview) { preview.destroy(); preview = null; }
+  if (landmarker) { try { landmarker.close(); } catch (_) {} landmarker = null; }
+  clf.prev = null; clf.emaCx = null; clf.latch = ""; fps = 0; frames = 0;
+}
+
+/* ---------------- HUD 按钮 ---------------- */
+const btn = document.createElement("button");
+btn.id = "btn-gesture";
+btn.className = "pill-btn";
+btn.type = "button";
+btn.title = "手势控制 (G)：张开手掌点亮 · 握拳星爆 · 剪刀手换主题";
+btn.setAttribute("aria-pressed", "false");
+btn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" ' +
+  'stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V5.5a1.5 1.5 0 0 1 3 0V12"/>' +
+  '<path d="M11 11.5V4.5a1.5 1.5 0 0 1 3 0V12"/><path d="M14 11.5V6.5a1.5 1.5 0 0 1 3 0V14"/>' +
+  '<path d="M17 12.5a1.5 1.5 0 0 1 3 0V15a7 7 0 0 1-7 7h-1.5a6.5 6.5 0 0 1-6-4L3 13.5a1.6 1.6 0 0 1 2.8-1.5L8 15"/></svg>' +
+  '<span>手势</span>';
+const btnLabel = btn.querySelector("span");
+
+function setBtnState(state) {
+  if (state === "on") {
+    btn.classList.add("active"); btn.setAttribute("aria-pressed", "true");
+    delete btn.dataset.state; btnLabel.textContent = "手势";
+  } else if (state === "off") {
+    btn.classList.remove("active"); btn.setAttribute("aria-pressed", "false");
+    delete btn.dataset.state; btnLabel.textContent = "手势";
+  } else {                                   // loading
+    btn.dataset.state = "loading"; btnLabel.textContent = "加载中";
+  }
+}
+
+btn.addEventListener("click", async () => {
+  if (stream) { await stop(); setBtnState("off"); return; }
+  setBtnState("loading");
+  try {
+    await start();
+    setBtnState("on");
+  } catch (err) {
+    await stop();
+    setBtnState("off");
+    const name = err && err.name || "";
+    if (name === "NotAllowedError" || name === "SecurityError") {
+      toast("摄像头权限被拒绝。点击地址栏左侧的摄像头图标允许后再试；页面需在 https 或 localhost 下运行。");
+    } else if (name === "NotFoundError" || name === "OverconstrainedError") {
+      toast("没有找到可用的摄像头设备。");
+    } else if (name === "NotReadableError") {
+      toast("摄像头被其它程序占用，请先关闭会议 / 直播类软件。");
+    } else {
+      toast("手势启动失败：" + (name || String(err && err.message || err)));
+    }
+    console.warn("[gesture] 启动失败：", err);
+  }
+});
+
+function mount() {
+  if (document.getElementById("btn-gesture")) return;
+  const bar = document.getElementById("btn-code") && document.getElementById("btn-code").parentElement;
+  if (!bar) return setTimeout(mount, 300);      // 等 bootApp 建好控制栏
+  bar.appendChild(btn);
+}
+mount();
+</script>
 </body>
 </html>
