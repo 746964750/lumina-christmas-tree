@@ -11,7 +11,7 @@
 部署后访问：
 
 ```
-https://baobaolong-art.github.io/lumina-christmas-tree/
+https://746964750.github.io/lumina-christmas-tree/
 ```
 
 ## 本地打开
