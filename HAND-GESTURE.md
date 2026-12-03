@@ -804,11 +804,11 @@ window.__lumina.engine.cycleTheme();
 
 | 文件 | 改动 | 行数 |
 |---|---|---|
-| `index.html` | 末尾新增一个 `<script type="module">` 块（4748–5191 行） | +443 行 |
+| `index.html` | 末尾新增一个 `<script type="module">` 块（4,748 行之后） | +477 行 |
 | `models/hand_landmarker.task` | 新增，模型自托管 | 7,819,105 B |
 | 其余 | 无 | 0 |
 
-`index.html`：178,334 B / 4,748 行 → 197,506 B / 5,191 行。文件全程 CRLF，改动前后均为 0 bare LF。
+`index.html`：178,334 B / 4,748 行 → 199,392 B / 5,225 行。文件全程 CRLF，改动前后均为 0 bare LF。其中手势主体 443 行，§15.6 的说明条与 flex 栈改动再占 34 行。
 
 按钮、预览窗 DOM、样式表**全部运行时创建**，HUD 的 HTML 区一行未动——这点与 §14.3 一致。
 
@@ -971,3 +971,51 @@ if (gesture === "fist") this.hold.fist = 0;    // ← 元凶
 5. **`lumina-noel.html` 是旧副本，未同步**。它和改动前的 `index.html` 内容一致，本次未改。
 6. **三个手势的确认时长不同**：张开手掌单帧成立即触发（齐射/点灯），握拳要连续 4 帧（≈270 ms），剪刀手要连续 6 帧（≈400 ms）。握拳和剪刀手故意留了更长的确认窗口，因为它们会改变场景状态（散开/换色），误触代价高；张开手掌只是放烟花，快一点没风险。
 7. **手部检测失败时会清空 `latch`**（`res.landmarks.length === 0` 分支）。这是刻意的：手离开再回来应该能重新触发。但也意味着**手在画面边缘反复进出会重复触发**，预览窗的「未检测到手」提示就是给这个场景排查用的。
+
+### 15.6 预览窗上方的操作说明条
+
+预览窗只有摄像头画面和骨架，第一次用的人不知道三个手势分别干什么。所以在它正上方加一行小字说明：`张手 点亮 / 齐射 · 握拳 星爆 · 剪刀 换主题`。要求是「不要太明显」，做法全部落在这一行字的克制上。
+
+**不在 DOM 里另起一层**。原来的 `.gesture-preview` 自己是 `position: fixed`，如果再加一个 fixed 的说明条，它和预览窗的相对位置就得靠 JS 算——而预览窗有两个状态会改高度（收起态 `44×44`、窄屏 `132px` 宽），每变一次都要重算一次 `bottom`。所以改成 **flex 竖栈包裹**：
+
+```css
+.gesture-stack {
+  position: fixed; left: 20px; bottom: var(--gp-bottom, 52px); z-index: 21;
+  display: flex; flex-direction: column; align-items: flex-start; gap: 7px;
+  pointer-events: none;
+  transition: opacity .55s cubic-bezier(.22,1,.36,1), transform .55s cubic-bezier(.22,1,.36,1);
+}
+.gesture-preview { position: relative; width: 200px; aspect-ratio: 16 / 9; /* 只留 width/height 过渡 */ }
+```
+
+`.gesture-stack` 承接原来挂在预览窗上的 `position: fixed` / `left` / `bottom` / `z-index` / 淡出过渡，预览窗退回 `position: relative` 当普通 flex 项。说明条永远在它上方 `gap: 7px`，**预览窗怎么变高变矮，说明条自动跟着走，零布局计算**。
+
+**克制体现在四组数值上**：
+
+| 项 | 值 | 理由 |
+|---|---|---|
+| 字号 | `10px` 等宽字体 | 比 HUD 图例的 `11px` 还小一档，不参与任何视觉重心竞争 |
+| 颜色 | `rgba(198,220,250,0.42)` | 蓝天白降到 42% 不透明度，深色场景上刚够读 |
+| 强调 | `<b>` 用 `rgba(150,214,255,0.7)` | 只提亮手势名，动作描述保持 42% |
+| 分隔符 | `<i>` 用 `0.2` | 几乎消失，靠 `gap:7px` 的空白分隔词组 |
+| 投影 | `0 1px 5px rgba(0,8,20,.92)` | 只在亮星粒子从字后面划过时托住可读性 |
+
+**淡入分两段**：说明条初始 `opacity: 0`，`.gesture-stack.is-live` 生效后变 `1`，带 `transition: opacity .45s ease .12s` 的 120 ms 延迟——预览窗先浮上来，说明条随后补上，不会显得是一整块东西砸下来。`is-live` 在 `appendChild` 后的下一帧加上，避免新节点带着终态样式插进 DOM 直接硬闪。
+
+**纯净模式（H 键）零成本联动**：`hud-layer` 这个 class 从预览窗挪到了 `.gesture-stack` 上，于是 `body.hud-hidden .hud-layer { opacity: 0 }` 一次作用到整条栈——说明条和预览窗一起淡出、一起平移 `translateY(6px)`，不需要为说明条单独写一条隐藏规则。这也是「包裹」比「两个并列 fixed 元素」更省事的地方。
+
+**布局实测**（`Emulation.setDeviceMetricsOverride` 逐个视口量 `getBoundingClientRect`）：
+
+| 视口 | 说明条位置 / 尺寸 | 预览窗位置 / 尺寸 | 间隙 | 重叠 |
+|---|---|---|---|---|
+| 1908×944 | (20, 754) / 234.7×13.5 | (20, 774.5) / 200×112.5 | 7 px | 无 |
+| 1908×944（收起态） | (20, 822.5) | (20, 843) / 44×44 | 7 px | 无 |
+| 600×900 | (20, 727.3) | (20, 747.8) / 132×74.3 | 7 px | 无 |
+| 420×800 | (20, 627.3) | (20, 647.8) / 132×74.3 | 7 px | 无 |
+
+说明条自然宽度 234.7 px 比预览窗的 200 px 宽 34.7 px，`align-items: flex-start` 让它左对齐悬挂，右侧多出的一截落在空处，不遮挡任何 HUD 元素。`max-width: calc(100vw - 40px)` + `flex-wrap: wrap` 是 420 px 以下的保险（实测该宽度下仍单行，尚未触发换行）。
+
+**纯净模式实测**：按 H → `body.hud-hidden = true`、`.gesture-stack` computed `opacity: 0` / `transform: matrix(1,0,0,1,0,6)` / `pointer-events: none`；再按 H 全部复原。截图确认说明条、预览窗、左下角图例、右下角控制栏同时消失，画面只剩星空与树。
+
+> 踩坑记录：第一次验证纯净模式时脚本往 `document` 和 `document.body` 各 dispatch 了一次 `keydown`（都带 `bubbles: true`），事件冒泡到 `window` 触发两次 `toggleHud()`，翻转两下等于没按，差点误判成「`hud-layer` 没生效」。用 `dispatchEvent` 模拟键盘时，**一次 dispatch 就够，冒泡会自己找到监听器**；连发两次反而是相互抵消。
+

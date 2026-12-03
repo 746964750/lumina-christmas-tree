@@ -4767,16 +4767,33 @@ const CONFIG = {
 
 /* ---------------- 预览窗样式（首次启用时注入一次） ---------------- */
 const PREVIEW_CSS = `
-.gesture-preview {
+.gesture-stack {
   position: fixed; left: 20px; bottom: var(--gp-bottom, 52px); z-index: 21;
-  width: 200px; aspect-ratio: 16 / 9;
+  display: flex; flex-direction: column; align-items: flex-start; gap: 7px;
+  pointer-events: none;
+  transition: opacity .55s cubic-bezier(.22,1,.36,1), transform .55s cubic-bezier(.22,1,.36,1);
+}
+.gesture-hint {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 7px;
+  max-width: calc(100vw - 40px);
+  font: 10px/1.35 ui-monospace, "SF Mono", Consolas, monospace;
+  letter-spacing: .05em; white-space: nowrap; user-select: none;
+  color: rgba(198, 220, 250, 0.42);
+  text-shadow: 0 1px 5px rgba(0, 8, 20, 0.92);
+  opacity: 0; transition: opacity .45s ease .12s;
+}
+.gesture-stack.is-live .gesture-hint { opacity: 1; }
+.gesture-hint b { color: rgba(150, 214, 255, 0.7); font-weight: 600; }
+.gesture-hint i { font-style: normal; color: rgba(198, 220, 250, 0.2); }
+.gesture-preview {
+  position: relative; width: 200px; aspect-ratio: 16 / 9;
   border-radius: 10px; overflow: hidden;
   background: rgba(4, 10, 24, 0.55);
   border: 1px solid rgba(180, 215, 255, 0.18);
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.42);
   -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
-  transition: width .28s cubic-bezier(.22,1,.36,1), height .28s cubic-bezier(.22,1,.36,1),
-              opacity .55s cubic-bezier(.22,1,.36,1), transform .55s cubic-bezier(.22,1,.36,1);
+  pointer-events: auto;
+  transition: width .28s cubic-bezier(.22,1,.36,1), height .28s cubic-bezier(.22,1,.36,1);
 }
 .gesture-preview .gp-video,
 .gesture-preview .gp-canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
@@ -4882,17 +4899,28 @@ class Preview {
   constructor() {
     ensureCss();
 
-    const root = document.createElement("div");
-    root.className = "gesture-preview hud-layer";   // hud-layer → 自动跟随 H 键纯净模式
-    root.innerHTML = [
-      '<video class="gp-video" muted playsinline></video>',
-      '<canvas class="gp-canvas" width="400" height="225"></canvas>',
-      '<button class="gp-toggle" type="button" title="收起 / 展开预览">−</button>',
-      '<div class="gp-meta"><b class="gp-name">未检测到手</b>' +
-        '<span class="gp-mask"></span><span class="gp-fps"></span></div>',
+    // 说明条与预览窗同处一个 fixed 栈里，预览窗高度变化（收起 / 窄屏）时说明自动跟随
+    const stack = document.createElement("div");
+    stack.className = "gesture-stack hud-layer";    // hud-layer → 自动跟随 H 键纯净模式
+    stack.innerHTML = [
+      '<div class="gesture-hint">' +
+        '<span><b>张手</b> 点亮 / 齐射</span><i>·</i>' +
+        '<span><b>握拳</b> 星爆</span><i>·</i>' +
+        '<span><b>剪刀</b> 换主题</span>' +
+      '</div>',
+      '<div class="gesture-preview">',
+        '<video class="gp-video" muted playsinline></video>',
+        '<canvas class="gp-canvas" width="400" height="225"></canvas>',
+        '<button class="gp-toggle" type="button" title="收起 / 展开预览">−</button>',
+        '<div class="gp-meta"><b class="gp-name">未检测到手</b>' +
+          '<span class="gp-mask"></span><span class="gp-fps"></span></div>',
+      '</div>',
     ].join("");
-    document.body.appendChild(root);
+    document.body.appendChild(stack);
+    requestAnimationFrame(() => stack.classList.add("is-live"));   // 淡入，开关时不会闪一下
 
+    const root = stack.querySelector(".gesture-preview");
+    this.stack  = stack;
     this.root   = root;
     this.video  = root.querySelector(".gp-video");
     this.canvas = root.querySelector(".gp-canvas");
@@ -4910,7 +4938,7 @@ class Preview {
 
     // 预览窗内指针事件不冒泡，避免穿透到 3D 场景触发相机拖拽
     for (const type of ["pointerdown", "pointermove", "pointerup", "wheel", "click"]) {
-      root.addEventListener(type, (e) => e.stopPropagation());
+      stack.addEventListener(type, (e) => e.stopPropagation());
     }
   }
 
@@ -4956,7 +4984,7 @@ class Preview {
   }
 
   destroy() {
-    this.root.remove();
+    this.stack.remove();
   }
 }
 
