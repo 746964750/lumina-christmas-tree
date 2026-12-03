@@ -4732,7 +4732,8 @@ window.LuminaEngine = (function () {
 
 <!-- ==== Hand Gesture Control (optional, off by default) ==== -->
 <script type="module">
-/* 摄像头手势控制：张开手掌点亮/齐射 · 握拳星爆 · 剪刀手换主题 · 手掌横移转树 · 前后推拉变焦。
+/* 摄像头手势控制：张开手掌点亮/齐射 · 握拳星爆 · 剪刀手换主题 · 比心放爱心烟花
+   · 手掌横移转树 · 前后推拉变焦。
    默认完全关闭，不点击「手势」按钮不会加载任何模型、也不会申请摄像头权限。 */
 
 const CDN   = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
@@ -4748,12 +4749,25 @@ const CONFIG = {
   pitchClamp: [-0.18, 0.34],
   distClamp: [9.8, 21.0],        // 与 wheel 的 clamp 完全一致
   pushSpeed: 0.42,               // palmScale 变化率阈值 /s（原 0.25，加大死区，手微晃不再变焦）
-  pinchEnter: 0.46,              // 拇指尖↔食指尖 < 掌心宽 *0.46 → 捏住（原 0.42，实测偏紧）
-  pinchExit: 0.78,               // 松开阈值（滞回）；同时是「握拳保护带」的边界
+  pinchEnter: 0.55,              // 拇指尖↔食指尖 < 掌心宽 *0.55 → 距离上算「靠近」
+                                 // （放宽了：真正把关的是 idxOut 形状闸，距离只负责粗筛，
+                                 //   真机捏取实测只有 0.20~0.26，原来 0.46 对松一点的捏法就偏紧）
+  pinchExit: 0.85,               // 松开阈值（滞回）；同时是「握拳保护带」的边界
   pinchGuardMs: 420,             // 捏取结束后继续抑制握拳的余温，避免「捏 → 变拳 → 星爆」
-  pinchFrames: 2,                // 连续 N 帧命中才算捏住（15 Hz 下 ≈130 ms，单帧抖动不算）
-  asymPinch: 0.22,               // 指尖凸出度闸：拳 +0.09 / 捏 +0.31~+0.39，取中间留 2.4 / 1.4 倍余量
-  asymFist: 0.18,                // 握拳要求食指不比其余三指凸出（挡住捏取）
+  /* 以下阈值统一用毫秒：MediaPipe 用 GPU 委托能跑到 12–15 Hz，换 CPU 委托只有 6–8 Hz，
+     按帧数会在慢机器上把「保持时间」拉长一倍，手感随机器变。 */
+  pinchHoldMs: 130,              // 捏合要连续保持这么久才算数（单帧抖动不算）
+  fistHoldMs: 260,               // 握拳保持（原 4 帧 @15 Hz）
+  peaceHoldMs: 380,              // 剪刀手保持（原 6 帧 @15 Hz）
+  heartHoldMs: 300,              // 比心保持（比握拳略长：手要停稳才算，路过不算）
+  /* 比心专属判据：拇指与食指是「交叉」而不是「相对捏住」，见 GestureClassifier.fingerHeart() */
+  heartPinchRatio: 0.13,         // 拇指尖↔食指尖 贴合度上限（实测比心 0.04 / 捏取 0.20）
+  heartToBase: 1.20,             // d(8,3)/d(4,3) 上限（比心 0.90 / 捏取 1.65）
+  /* 拳/捏的真正判据：食指指尖相对其掌指关节向外伸出多少（2D，掌心宽归一化）。
+     真机实测 握拳 −0.22~−0.31（指尖卷回掌心）、捏取 +0.47~+0.52（食指前伸）、张手 +0.84。
+     只看一根手指、不吃 z 噪声，三种手形之间留 3 倍以上余量。 */
+  idxOutPinch: 0.35,             // ≥ 0.35 → 食指确实伸在外面（捏取 / 张手）
+  idxOutFist: 0.10,              // < 0.10 → 食指卷回来了（握拳）
   curlFist: 0.85,                // 四指平均蜷曲度 < 0.85 = 都蜷着（实测拳 0.61 / 张手 1.27~1.37）
   curlOpen: 0.95,                // 四指平均蜷曲度 > 0.95 = 全伸（掩码误判成 10000 时的兜底）
 };
@@ -4864,12 +4878,15 @@ const HAND_CONNECTIONS = [
   [0,17],
 ];
 const TIPS = [4, 8, 12, 16, 20];
-const HIT_MS = { open_palm: 1200, fist: 1200, peace: 2000 };   // 高亮时长 = 对应冷却窗口
+const HIT_MS = { open_palm: 1200, fist: 1200, peace: 2000, finger_heart: 1600 };   // 高亮时长 = 对应冷却窗口
 const GESTURE_LABEL = {
-  open_palm: "张开手掌 · 点亮 / 齐射",
-  fist:      "握拳 · 星爆",
-  peace:     "剪刀手 · 换主题",
+  open_palm:    "张开手掌 · 点亮 / 齐射",
+  fist:         "握拳 · 星爆",
+  peace:        "剪刀手 · 换主题",
+  finger_heart: "比心 · 爱心烟花",
 };
+/* 手势 → 冷却槽。一个手势一个槽，别用三目链硬凑，加手势时容易漏。 */
+const GESTURE_KEY = { open_palm: "palm", fist: "fist", peace: "peace", finger_heart: "heart" };
 
 /* ---------------- 左下角预览窗 ---------------- */
 /* 取图例与控制栏里「顶边到视口底」更大的那个再留 8px。
@@ -4986,8 +5003,8 @@ class GestureClassifier {
   constructor() {
     this.prev = null;               // {t, cx, scale}
     this.smoothScale = 0;
-    this.hold = { fist: 0, peace: 0 };
-    this.cooldown = { palm: 0, fist: 0, peace: 0 };   // 记录「下次可触发时刻」
+    this.hold = { fist: 0, peace: 0, heart: 0 };
+    this.cooldown = { palm: 0, fist: 0, peace: 0, heart: 0 };   // 记录「下次可触发时刻」
     this.emaCx = null;
     this.latch = "";                // 当前已触发过的手势，用于边沿检测
     this.pinchGuardUntil = 0;       // 捏取保护带截止时刻：此期间不累加握拳 / 剪刀手
@@ -5012,7 +5029,8 @@ class GestureClassifier {
      asym = 食指 − 其余三指均值。握拳时四指一起蜷，食指不凸出（asym≈0）；捏取时只有食指
      伸出去（asym 大）；张开时小指最远，食指反而不突出（asym 为负）。
      2D 的 tip/PIP 长度比会随手掌朝向整体漂移（真机握拳读出 01111、捏取读出 11111），
-     asym 是这三个手形之间唯一留出 3 倍余量的量。 */
+     asym 曾用来分拳/捏，但真机捏取只给到 0.196（低于任何安全阈值），
+     现在降级为调试读数，判定改用 indexOut()。 */
   static curlShape(lm, palmScale) {
     const AR = GestureClassifier.AR;
     const d3 = (a, b) => Math.hypot((a.x - b.x) * AR, a.y - b.y, (a.z - b.z) * AR);
@@ -5022,8 +5040,30 @@ class GestureClassifier {
     return { c, avg, asym };
   }
 
-  /* 食指是否前伸（2D 版）。曾用作拳/捏的判据，但它在真机上会随手掌朝向整体漂移
-     （真机握拳也返回 true），判定已改用 curlShape().asym，这里只留给调试对照。 */
+  /* 食指相对掌指关节向外伸出多少：dist(指尖, 手腕) − dist(掌指关节, 手腕)，掌心宽归一化。
+     纯 2D（z 噪声大，加进去反而把拳/捏的差距压小）。
+       握拳  −0.22 ~ −0.31   指尖卷回掌心，比自己的关节还靠近手腕
+       捏取  +0.47 ~ +0.52   食指前伸，指尖明显比关节远
+       张手  +0.84
+     这是拳与捏之间唯一一处留出 3 倍以上余量的量，且不受「四指掩码」矛盾影响。 */
+  static indexOut(lm, palmScale) {
+    return (GestureClassifier.dist(lm[8], lm[0]) - GestureClassifier.dist(lm[5], lm[0])) / palmScale;
+  }
+
+  /* 比心（拇指与食指交叉成心）与捏取（两指尖相对靠拢）的几何差别：
+     交叉时食指尖落在拇指「IP 关节 3 → 指尖 4」这一段上，甚至更靠掌根，
+     所以 dist(8,3) 比 dist(4,3) 还短，比值 < 1；
+     捏取是两指尖相向靠拢，食指尖永远越过拇指尖，比值 > 1.5。
+     实测（IMAGE 模式）：比心 ratio 0.04 / toBase 0.90；捏取 0.20 / 1.65；
+     握拳 0.25 / 1.83；张手 0.99 / 4.6。两个条件都对才叫比心。 */
+  static fingerHeart(lm, palmScale) {
+    const d48 = GestureClassifier.dist(lm[4], lm[8]);
+    const d43 = GestureClassifier.dist(lm[4], lm[3]) || 1e-6;
+    const d83 = GestureClassifier.dist(lm[8], lm[3]);
+    return { ratio: d48 / palmScale, toBase: d83 / d43 };
+  }
+
+  /* 食指是否前伸（2D 版）。真机上会随手掌朝向整体漂移（握拳也返回 true），只留调试对照。 */
   static indexExtended(lm, AR) {
     const a = { x: (lm[8].x - lm[5].x) * AR, y: lm[8].y - lm[5].y };
     const b = { x: (lm[6].x - lm[5].x) * AR, y: lm[6].y - lm[5].y };
@@ -5083,25 +5123,40 @@ class GestureClassifier {
        同一套代码三种结果——2D 的 tip/PIP 长度比会随手掌朝向整体漂移，不能当判据。
        改用 curlShape 的 3D 形状后三张 fixture 一次分清：
          握拳 curlAvg 0.61 asym +0.09 / 捏取 0.61~0.67 asym +0.31~+0.39 / 张开 1.27~1.37 asym −0.15。
-       asym 是拳与捏之间唯一留出 3 倍余量的量，所以拿它当闸。 */
+       拳与捏的 curlAvg、d48、mask 全都重合，只有 idxOut（食指伸出量）分得开，拿它当闸。 */
     const shape = GestureClassifier.curlShape(lm, palmScale);
     const curlAvg = shape.avg, asym = shape.asym;
+
+    /* 拳/捏的分界线：食指有没有伸出去。握拳时指尖卷回掌心 → 负值；
+       捏取时食指前伸 → +0.5 左右。真机上 d48（0.20~0.25）和 curlAvg（0.60~0.68）
+       在拳与捏之间几乎重合，唯一拉得开的就是这一项。 */
+    const idxOut = GestureClassifier.indexOut(lm, palmScale);
 
     /* 保护带边界用 pinchExit（不是 pinchEnter）。捏取时拇指/食指距离在 0.46~0.78 之间抖动，
        若按 enter 判定，保护带瞬间失效、握拳计数立刻累加 —— 捏取就变成星爆，这就是两者打架的原因。
        捏完再留 pinchGuardMs 的余温，松手那几帧也不会被当成握拳。 */
-    const pinchLike = pinchRatio < CONFIG.pinchExit && asym >= CONFIG.asymPinch;
+    const pinchLike = pinchRatio < CONFIG.pinchExit && idxOut >= CONFIG.idxOutPinch;
     if (pinchLike) this.pinchGuardUntil = now + CONFIG.pinchGuardMs;
     const pinchGuard = now < this.pinchGuardUntil;
 
     /* 握拳改用形状判定。真机握拳 mask 读出 01111，四个 bit 的严格相等永远匹配不上——
        这是「握拳没星爆」在真机上的第二层原因（第一层是捏取误触发 pinchGuard，
        把 hold.fist 冻在 0，见 v0.9 的修复）。
-       curlAvg 小 = 四指都蜷着；asym 小 = 食指没比其余凸出（排除捏取）。 */
-    const fistLike = curlAvg < CONFIG.curlFist && asym < CONFIG.asymFist;
+       curlAvg 小 = 四指都蜷着；idxOut 小 = 食指也卷回来了（捏取时食指是伸着的，直接被排除）。 */
+    const fistLike = curlAvg < CONFIG.curlFist && idxOut < CONFIG.idxOutFist;
 
-    this.hold.fist  = (fistLike && !pinchGuard) ? this.hold.fist + 1 : 0;            // ≈270 ms @15 Hz
-    this.hold.peace = (four === "1100" && !pinchGuard) ? this.hold.peace + 1 : 0;   // ≈400 ms @15 Hz
+    /* hold 存的是「这一手势从哪一刻开始的」，不是帧数：检测帧率在 6~15 Hz 之间浮动，
+       按帧数算时间会让慢机器上的握拳多等一倍。0 表示当前不成立。 */
+    this.hold.fist  = (fistLike && !pinchGuard) ? (this.hold.fist || now) : 0;
+    this.hold.peace = (four === "1100" && !pinchGuard) ? (this.hold.peace || now) : 0;
+
+    /* 比心单独算一份形状：它天然满足「拇指食指尖靠近」，不先认出来就会被当成捏取，
+       光标拖着走、甚至把礼盒打开。这里刻意不吃 pinchGuard 的余温——比心本身就贴着。 */
+    const heartShape = GestureClassifier.fingerHeart(lm, palmScale);
+    const heartLike = heartShape.ratio < CONFIG.heartPinchRatio
+                   && heartShape.toBase < CONFIG.heartToBase
+                   && idxOut > -0.05;
+    this.hold.heart = heartLike ? (this.hold.heart || now) : 0;
 
     /* 真机捏取时食指是弯的，但 tip→PIP 距离仍大于 PIP→MCP，mask 直接给成 11111
        （实测 pinch 0.163 那一帧就是 11111），不给它开口子就会「捏一下放一轮齐射」。
@@ -5109,15 +5164,17 @@ class GestureClassifier {
        pinchRatio > pinchExit 挡掉拳头与捏取（两者实测 0.16~0.27，真张手 1.0~1.5）。
        不用 pinchGuard 是因为它带 420 ms 余温，「捏完立刻张手」会被吞掉一个动作。 */
     let gesture = null;
-    if ((four === "1111" || curlAvg > CONFIG.curlOpen) && pinchRatio > CONFIG.pinchExit) gesture = "open_palm";
-    else if (this.hold.fist >= 4) gesture = "fist";
-    else if (this.hold.peace >= 6) gesture = "peace";
+    if (this.hold.heart && now - this.hold.heart >= CONFIG.heartHoldMs) gesture = "finger_heart";
+    else if ((four === "1111" || curlAvg > CONFIG.curlOpen) && pinchRatio > CONFIG.pinchExit) gesture = "open_palm";
+    else if (this.hold.fist && now - this.hold.fist >= CONFIG.fistHoldMs) gesture = "fist";
+    else if (this.hold.peace && now - this.hold.peace >= CONFIG.peaceHoldMs) gesture = "peace";
 
     // 边沿触发：同一手势持续保持只执行一次，换手形或手离开画面后才重新武装。
     // 只靠冷却挡不住连续性——张开手掌保持 10 秒会连打 8 次齐射，粒子堆到 5 万帧率腰斩。
-    if (gesture && gesture !== this.latch && now > cd[gesture === "peace" ? "peace" : gesture === "fist" ? "fist" : "palm"]) {
+    const gk = GESTURE_KEY[gesture];
+    if (gesture && gesture !== this.latch && now > (cd[gk] || 0)) {
       out.event = gesture;
-      cd[gesture === "peace" ? "peace" : gesture === "fist" ? "fist" : "palm"] = now + (HIT_MS[gesture] || 1200);
+      cd[gk] = now + (HIT_MS[gesture] || 1200);
       this.latch = gesture;
       /* 这里刻意不清零 hold：一旦清零，下一帧 hold 就掉到阈值以下，
          gesture 变回 null 触发下面的重新武装，latch 形同虚设——
@@ -5142,6 +5199,11 @@ function bind(engine, g) {
     case "open_palm": engine.ignited ? engine.launchGrandSalvo() : engine.ignite(); break;
     case "fist":      engine.toggleScatter();  break;
     case "peace":     engine.cycleTheme();     break;
+    /* 比心 = 一颗爱心烟花。没点亮时先点亮，否则烟花在暗场里看不见。 */
+    case "finger_heart":
+      if (!engine.ignited) engine.ignite();
+      engine.launchFirework(0.6, 5.35, -2.6, "heart", [1.75, 0.24, 0.56]);
+      break;
   }
 }
 
@@ -5158,7 +5220,10 @@ async function start() {
   const { FilesetResolver, HandLandmarker } = await import(CDN + "/vision_bundle.mjs");
   const vision = await FilesetResolver.forVisionTasks(CDN + "/wasm");
   landmarker = await HandLandmarker.createFromOptions(vision, {
-    baseOptions: { modelAssetPath: MODEL, delegate: "GPU" },
+    /* CPU 而不是 GPU：页面本身在跑 52k 粒子的 WebGL2 渲染，ANGLE 的 GPU 委托和它抢同一个
+       GPU 进程，繁忙时 detectForVideo 会静默返回空结果（页面表现成「一直是未检测到手」，
+       刷新几次又偶尔正常）。CPU 委托在 640×480、15 Hz 下每帧只要几毫秒，稳定得多。 */
+    baseOptions: { modelAssetPath: MODEL, delegate: "CPU" },
     runningMode: "VIDEO",
     numHands: 1,
     minHandDetectionConfidence: 0.6,
@@ -5212,28 +5277,33 @@ async function stop() {
   if (preview) { preview.destroy(); preview = null; }
   if (landmarker) { try { landmarker.close(); } catch (_) {} landmarker = null; }
   clf.prev = null; clf.emaCx = null; clf.latch = ""; fps = 0; frames = 0;
-  pinchHeld = false; pinchFrames = 0; window.__luminaGesture = null;
+  pinchHeld = false; pinchSince = 0; window.__luminaGesture = null;
 }
 
 /* ---------------- 指针发布：给礼盒层读的只读快照 ----------------
    手势模块是独立闭包，礼盒层要拿同一份指尖坐标才能做圆圈光标与「捏取开盒」。
    这里只写快照，不参与任何判定，也不改变原有手势行为。 */
 let pinchHeld = false;
-let pinchFrames = 0;
+let pinchSince = 0;
 
 function publishPointer(lm, g, now) {
   const palm = GestureClassifier.dist(lm[0], lm[9]) || 1e-6;
   const ratio = GestureClassifier.dist(lm[4], lm[8]) / palm;
 
-  /* 捏合确认：① 形状必须像「只有食指伸出去」（asym 大）——握拳的 d48 只有 0.19~0.27，比 pinchEnter 还小；
-            ② 连续 pinchFrames 帧
-     命中才算数。检测只有 12–15 Hz，两帧 ≈130 ms，手感上仍是「一捏就中」，但误触少一个量级。 */
-  const shape = GestureClassifier.curlShape(lm, palm);
-  const pinchNow = ratio < CONFIG.pinchEnter && shape.asym >= CONFIG.asymPinch;
-  const pinchOff = ratio > CONFIG.pinchExit || shape.asym < CONFIG.asymPinch * 0.6;
-  if (pinchNow) pinchFrames++;
-  else if (pinchOff) { pinchFrames = 0; pinchHeld = false; }
-  if (!pinchHeld && pinchFrames >= CONFIG.pinchFrames) pinchHeld = true;
+  /* 捏合确认：① 食指必须真的伸在外面（idxOut ≥ 0.35）——握拳的 d48 只有 0.19~0.27，
+     比 pinchEnter 还小，光看距离会把拳头当捏合；
+            ② 连续保持 pinchHoldMs 才算数（130 ms，单帧抖动不算），
+     手感上仍是「一捏就中」，但误触少一个量级。 */
+  const idxOut = GestureClassifier.indexOut(lm, palm);
+  /* 比心也是「拇指食指尖贴着」，但它不是捏取：不排除的话，比个心会把光标拖着走、
+     顺手把礼盒开了。判定与 classify() 完全一致。 */
+  const hs = GestureClassifier.fingerHeart(lm, palm);
+  const heartNow = hs.ratio < CONFIG.heartPinchRatio && hs.toBase < CONFIG.heartToBase;
+  const pinchNow = ratio < CONFIG.pinchEnter && idxOut >= CONFIG.idxOutPinch && !heartNow;
+  const pinchOff = ratio > CONFIG.pinchExit || idxOut < CONFIG.idxOutPinch * 0.6;
+  if (pinchNow) { if (!pinchSince) pinchSince = now; }
+  else if (pinchOff) { pinchSince = 0; pinchHeld = false; }
+  if (!pinchHeld && pinchSince && now - pinchSince >= CONFIG.pinchHoldMs) pinchHeld = true;
 
   window.__luminaGesture = {
     active: true,
@@ -5251,7 +5321,7 @@ const btn = document.createElement("button");
 btn.id = "btn-gesture";
 btn.className = "pill-btn";
 btn.type = "button";
-btn.title = "手势控制 (G)：张开手掌点亮 · 握拳星爆 · 剪刀手换主题";
+btn.title = "手势控制 (G)：张开手掌点亮 · 握拳星爆 · 剪刀手换主题 · 比心放爱心烟花";
 btn.setAttribute("aria-pressed", "false");
 btn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" ' +
   'stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V5.5a1.5 1.5 0 0 1 3 0V12"/>' +

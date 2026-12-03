@@ -1359,3 +1359,312 @@ if ((four === "1111" || curlAvg > CONFIG.curlOpen) && pinchRatio > CONFIG.pinchE
 - 握拳需保持约 270 ms（4 帧 @15 Hz）才触发，这是有意的去抖，不是延迟 bug。
 - `curlFist 0.85` 对「半握键盘」的手势（手指搭在桌面上）可能误判成握拳；真机上如果发现路过键盘就星爆，把 `curlFist` 收到 0.75。
 - 双手仍只取第一只（`numHands: 1`）。
+---
+
+## 19. 捏取与握拳仍然打架：改用 `idxOut`（食指外伸量）做形状闸（2026-12-03 第四轮修复）
+
+### 19.1 现象与真机读数
+
+第三轮（§18）把判据换成 `curlAvg + asym` 之后，握拳能稳定出星爆，但**捏取开始漏判**，用户反馈「捏取的动作再优化一下，还是会和握拳有冲突」。真机测试台截图（1908×944）读数：
+
+| 量 | 值 | 落到哪 |
+| --- | --- | --- |
+| `mask` | `01111` | 拇指被算作伸开，四指全收 |
+| `pinchRatio` | 0.223（`d48` 0.0588 / `palmScale` 0.2600） | 手指确实够近 |
+| `indexUp` | true | 2D 版判定说食指伸着 |
+| `curlAvg` | 0.610 | 低于 `curlFist 0.85`，像拳头 |
+| `asym` | **+0.196** | 卡在 `asymFist 0.18` 与 `asymPinch 0.22` 之间 |
+| `fistLike` / `pinching` | false / false | **两个都不成立 → 这一帧什么都没发生** |
+
+`asym` 的死区只有 0.04 宽，真机捏取恰好掉进去：捏松一点不进捏取，捏紧一点 `asym < 0.18` 又被判成握拳，于是「捏取和握拳打架」。
+
+### 19.2 为什么 `asym` 不可靠
+
+```
+asym = curl[0] - mean(curl[1..3])，其中 curl[i] = dist3(指尖, lm[9]) / palmScale
+```
+
+`curlShape()` 用的 `dist3()` 把 z 也换算进来（`(a.z-b.z)*AR`）。MediaPipe 的 z 是单目深度估计，噪声远大于 x/y；同一个捏取姿势在 fixture 上给 +0.285（§18.5），真机上只给 +0.196。**把带 z 的量当主判据，余量会被透视噪声吃光。**
+
+### 19.3 新判据：`indexOut()`（纯 2D）
+
+```js
+/* 食指相对掌指关节向外伸出多少（纯 2D，掌心宽归一化）：
+   张手 / 捏取时手指伸出去 → 指尖比 MCP 更远离手腕 → 明显正值；
+   握拳时手指卷回掌心 → 指尖比 MCP 更靠近手腕 → 负值。
+   刻意不用 z：单目深度噪声比 x/y 大一个量级。 */
+static indexOut(lm, palmScale) {
+  return (GestureClassifier.dist(lm[8], lm[0]) - GestureClassifier.dist(lm[5], lm[0])) / palmScale;
+}
+```
+
+物理含义直白：**食指指尖比掌指关节离手腕更远多少**。握拳时指尖缩回，差值为负；捏取和张手时指尖外伸，差值为正。
+
+### 19.4 实测分离度（IMAGE 模式，`numHands 2`，`minConfidence 0.3`，长边 ≤1280）
+
+| fixture | 尺寸 | `palmScale` | `pinchRatio` | **`idxOut`** | `idxOut3d` | `curlAvg` | `asym` | score |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 真机捏取 pinch2 | 921×534 | 0.263 | 0.223 | **+0.481** | +0.497 | 0.641 | 0.215 | 1.00 |
+| 真机捏取 pinch1 | 922×526 | 0.209 | 0.197 | **+0.488** | 0.520 | 0.553 | 0.314 | 0.99 |
+| 真机握拳 fist1 | 934×548 | 0.334 | 0.242 | **−0.297** | −0.130 | 0.581 | 0.007 | 1.00 |
+| 合成握拳 fistS | 960×1280 | — | — | **−0.235** | −0.001 | 0.346 | 0.143 | — |
+| 合成张手 palmS | 960×1280 | — | 1.492 | **+0.878** | — | 1.239 | −0.080 | — |
+
+握拳 ≤ −0.235、捏取 ≥ +0.481，间隙 **0.72**。取 `idxOutPinch 0.35`（对捏取 3.4 倍余量）与 `idxOutFist 0.10`（对握拳 1.4 倍余量），中间留 0.25 的缓冲带——落在缓冲带里既不算捏取也不算握拳，宁可不动也不误触。
+
+> 表里三张真机截图都含有**第二只手**（搭在键盘上）：`palmScale 0.100 / pinchRatio 1.771 / idxOut 1.327 / curlAvg 1.267`。`numHands: 2` 时必须先紧裁掉，否则会取错手，读数完全不可信。
+
+### 19.5 主页面落地（`index.html`）
+
+CONFIG（约 4755 行，删掉 `asymPinch` / `asymFist`）：
+
+```js
+  /* 拳/捏分离（v3）：看食指伸出去多少，不看四指掩码（三路径互相矛盾）也不吃 z 噪声。
+     实测：握拳 −0.22 ~ −0.31，捏取 +0.47 ~ +0.52，张手 +0.84。 */
+  idxOutPinch: 0.35,             // 食指外伸 ≥ 此值才算「伸出去」（对捏取 3.4 倍余量）
+  idxOutFist: 0.10,              // < 此值才算卷回来（对握拳 1.4 倍余量）
+```
+
+`classify()`：
+
+```js
+const idxOut = GestureClassifier.indexOut(lm, palmScale);
+const pinchLike = pinchRatio < CONFIG.pinchExit && idxOut >= CONFIG.idxOutPinch;
+if (pinchLike) pinchGuardUntil = now + CONFIG.pinchGuardMs;
+const pinchGuard = now < pinchGuardUntil;
+const fistLike = curlAvg < CONFIG.curlFist && idxOut < CONFIG.idxOutFist;
+```
+
+`publishPointer()`（约 5232 行）：
+
+```js
+const idxOut   = GestureClassifier.indexOut(lm, palm);
+const pinchNow = ratio < CONFIG.pinchEnter && idxOut >= CONFIG.idxOutPinch;
+const pinchOff = ratio > CONFIG.pinchExit || idxOut < CONFIG.idxOutPinch * 0.6;
+```
+
+`curlAvg / asym` 保留，但只做测试台读数；`indexExtended()` 同理保留不参与判定。
+
+### 19.6 距离阈值放宽
+
+| 参数 | 旧 | 新 | 理由 |
+| --- | --- | --- | --- |
+| `pinchEnter` | 0.46 | **0.55** | 距离只做粗筛，形状由 `idxOut` 把关；真机捏取实测 0.197–0.246，放宽后松一点的捏法也能进 |
+| `pinchExit` | 0.78 | **0.85** | 滞回带同步放宽，避免「捏住不放但手抖」反复开合 |
+
+副作用可控：捏住后手半开（`ratio ≈ 0.6`）仍算捏住，要 `ratio > 0.85` 或 `idxOut < 0.21` 才松开——与「捏住不放」的操作习惯一致。真正挡住「握拳被当成捏取」的是 `idxOut < 0.10`。
+
+### 19.7 GPU 委托在本页面会静默失效（本轮最耗时的坑）
+
+- **症状**：页面里 `mask` 恒为空串、`gp-fps` 恒空、`window.__luminaGesture` 恒为 `null`（走 `preview.reset()` 的「未检测到手」分支），但**同一个 fixture 在测试台 IMAGE 模式下正常检出**，且 `video` 元素确有画面（中心像素 RGB 187,149,141）。
+- **根因**：主页面自身在跑 52,000 粒子的 WebGL2，MediaPipe 的 GPU delegate 与它抢同一个 GPU 进程；`detect()` 返回空数组，**不抛异常、不告警**。
+- **修法**（`index.html` 约 5180 行）：
+
+```js
+baseOptions: {
+  modelAssetPath: MODEL,
+  /* 必须显式用 CPU：本页面在跑 52k 粒子的 WebGL2，GPU delegate 会和它抢
+     同一个 GPU 进程，detect() 静默返回空结果（不报错、不打日志），
+     表现为「检测不到手」。CPU 委托实测 10–13 fps，足够 66 ms 间隔使用。 */
+  delegate: "CPU",
+},
+```
+
+改完立即检出（`mask 01111`），实测 10–13 fps、0 console 错误。
+
+> 教训：`detect()` 返回空数组不等于「画面里没有手」，页面越重越要先怀疑 delegate。
+
+### 19.8 帧数阈值全部改成毫秒
+
+检测帧率在 **6–15 Hz** 之间浮动（取决于机器负载与 delegate），按帧数算「保持时间」会随机器漂移：同一份 `fist >= 4 帧`，15 Hz 下是 270 ms，7 Hz 下变成 570 ms。
+
+| CONFIG | 旧 | 新 |
+| --- | --- | --- |
+| `pinchFrames: 2` | 帧数 | 删掉，改 `pinchHoldMs: 130` |
+| `fist >= 4` | 帧数 | `fistHoldMs: 260` |
+| `peace >= 6` | 帧数 | `peaceHoldMs: 380` |
+
+`hold` 存的不再是帧数，而是**这一手势从哪一刻开始的**时间戳（`0` 表示不成立）：
+
+```js
+/* hold 存的是「这一手势从哪一刻开始的」，不是帧数：检测帧率在 6~15 Hz 之间浮动，
+   按帧数算时间会让慢机器上的握拳多等一倍。0 表示当前不成立。 */
+this.hold.fist  = (fistLike && !pinchGuard) ? (this.hold.fist || now) : 0;
+this.hold.peace = (four === "1100" && !pinchGuard) ? (this.hold.peace || now) : 0;
+```
+
+```js
+else if (this.hold.fist && now - this.hold.fist >= CONFIG.fistHoldMs) gesture = "fist";
+else if (this.hold.peace && now - this.hold.peace >= CONFIG.peaceHoldMs) gesture = "peace";
+```
+
+捏取同理：
+
+```js
+let pinchSince = 0;                       // 之前是 let pinchFrames = 0;
+if (pinchNow) { if (!pinchSince) pinchSince = now; }
+else if (pinchOff) { pinchSince = 0; pinchHeld = false; }
+if (!pinchHeld && pinchSince && now - pinchSince >= CONFIG.pinchHoldMs) pinchHeld = true;
+```
+
+### 19.9 mock 摄像头回归（五段序列 + 礼盒闭环）
+
+序列：`palm 2.6s → pinch2 3.2s → fist1 3.2s → pinch1 3.2s → palm 2.6s`，hook `engine.ignite / launchGrandSalvo / toggleScatter / cycleTheme` 计数。
+
+| 段 | `mask` | `pinchRatio` | `pinching` | 触发 | 判定 |
+| --- | --- | --- | --- | --- | --- |
+| palm | `11111` | 1.029 | false | `ignite 1` | ✓ 点亮一次 |
+| pinch2 | `01111` | 0.246 | **true** | 无 | ✓ 只捏取，不点亮 |
+| fist1 | `01111` | 0.212 | **false** | `scatter 1` | ✓ 出星爆（**与捏取 mask 完全相同，证明掩码不可判**） |
+| pinch1 | `01111` | 0.209 | **true** | 无 | ✓ |
+| palm 二轮 | `11111` | 1.029 | false | `salvo 1` | ✓ 已点亮时改齐射 |
+
+礼盒闭环（用 `__luminaGifts._debug()` 的 `items[].sx/sy` + `nx/ny` 梯度解出瞄准偏移，实测 `dnx/dsx ≈ −1.0`、`dny/dsy ≈ +1.33`，映射 `gx = innerWidth*(0.5+(nx-0.5)*1.8)`）：`.gift-cursor.is-hot = true` → 捏合 → `action: close`（上一轮已开）→ 手离开再回 → `action: open`、`modalOpen: true`。截图 `dsh-workspace/.tmp-shot-open.png`。
+
+0 console 错误；`node --check` 通过（抽出 module script 单独校验）。
+
+### 19.10 测试台同步与两个坑
+
+同步项（`gesture-lab.html`，885 行）：CFG 换成 `idxOutPinch 0.35 / idxOutFist 0.10`、新增 `indexOut()`、读数表加「食指外伸 idxOut 拳/捏主判据」行、`asym` 标注「仅参考」、预设的握拳改按 `fistLike` 判、`PARAM_ROWS` 换成两项 idxOut、`t-enter` 标签同步 0.55。
+
+- **坑一：块注释漏闭合 → `fps` 恒 0、读数全 `—`**。`consume()` 里新加的块注释少写结尾，把后面 `const pinching / fistLike / four / gesture` 整段吞进注释；`const m = {… pinching …}` 抛 `ReferenceError`，被 `detectOnce()` 的 `try/catch` 吞掉，只剩 `log('detect 失败')`。表现极具迷惑性：模型 chip 仍是「模型就绪」、图片也正常载入（`#ghost` 画布尺寸正确），就是没有读数。**排查顺序：先看 `fps` chip，恒 0 且无读数 → 直接怀疑异常被 catch 吞了。**
+- **坑二：`?img=` 早于模型就绪**。`img.onload` 里 `if (landmarker) detectOnce()`，若图片在 `boot()` 完成前就载入（本地缓存命中很快），这一次检测被跳过且不会重试；现在的 `loop()` 只要 `source !== 'none'` 且距上次检测 ≥ `detectIntervalMs` 就会持续检测，因此图片模式也能自动补上。
+
+修完实测：pinch2 `idxOut +0.469 / pinching true / open_palm 已抑制`；fist1 `idxOut −0.316 / fistLike true / pinching false`；palmS `idxOut +0.839 / curlAvg 0.916`；15 fps、「参数一致」、「模型就绪」。
+
+### 19.11 回退带与注意事项
+
+| 参数 | 安全区间 | 调低 / 调高的后果 |
+| --- | --- | --- |
+| `idxOutPinch` | 0.28 – 0.42 | 低 → 更容易判捏取（可能把半握算进来）；高 → 捏不出来 |
+| `idxOutFist` | 0.06 – 0.16 | 高 → 食指稍伸也算拳（捏取开头的帧会被算成拳）；低 → 握拳不出星爆 |
+| `pinchEnter` | 0.50 – 0.60 | 必须显著小于 `pinchExit`，否则没有滞回、开合抖动 |
+| `pinchExit` | 0.80 – 0.92 | 高 → 手要张很开才算松开；低 → 捏住时手一抖就断 |
+| `pinchHoldMs` | 100 – 180 | 低 → 单帧抖动误触；高 → 捏一下没反应 |
+| `fistHoldMs` | 220 – 300 | 同上 |
+| `peaceHoldMs` | 320 – 450 | 同上 |
+
+- 握拳仍需「停住」约 0.26 s；捏取 0.13 s 即可，但拇指食指必须真靠近（`pinchRatio < 0.55`）。
+- `indexExtended()` 与 `curlShape().asym` 仍保留在代码里，只做调试对照，不参与任何判定。
+- 双手仍只取第一只（`numHands: 1`）；截图/测试时画面里若出现第二只手，必须紧裁。
+
+---
+
+## 20. 新增「比心」手势：拇指食指交叉 vs 相对捏合（2026-12-03 第五轮）
+
+### 20.1 现象
+
+用户对着摄像头做「手指比心」（拇指与食指尖交叉成心形），测试台读数全部是 `—`，左上角显示「未检测到手」：
+
+| 读数 | 值 |
+| --- | --- |
+| mask | 空 |
+| pinchRatio | — |
+| gesture | 未检测到手 |
+
+### 20.2 先分清「判不出来」和「根本没有关键点」
+
+把那张截图丢进探针页走 IMAGE 模式（`numHands: 2`、`minConfidence 0.3`、长边 1280），返回 `none: true`——**MediaPipe 一只手都没检出**，不是判定逻辑的问题。原因有两个，都是取景问题：
+
+1. 掌根（手腕）出画：截图里手掌下半截在画面外，21 点模型需要完整手掌才稳定出点；
+2. 手贴镜头：手掌占画面过大，指尖被裁。
+
+补边（pad 25 / pad 60）也救不回来，因为缺的是掌根不是边距。**结论：比心可以识别，但前提是手掌完整入画**，这一点必须先跟用户讲清楚，否则会被当成「识别不出来」。
+
+### 20.3 比心与捏取的几何差别
+
+两者都是「拇指食指尖靠近」，`pinchRatio = d(4,8)/palmScale` 都很小，光看距离必然混淆。区别在指尖的相对位置：
+
+- **捏取**：食指尖越过拇指尖，落在拇指之外 → `d(8,3) / d(4,3) > 1`
+- **比心**：食指尖压在拇指 IP(3) 到指尖(4) 这一段上 → `d(8,3) / d(4,3) < 1`
+
+```js
+static fingerHeart(lm, palmScale) {
+  const d48 = GestureClassifier.dist(lm[4], lm[8]);
+  const d43 = GestureClassifier.dist(lm[4], lm[3]) || 1e-6;
+  const d83 = GestureClassifier.dist(lm[8], lm[3]);
+  return { ratio: d48 / palmScale, toBase: d83 / d43 };
+}
+```
+
+纯 2D（`dist()` 内部只把 x 乘 `AR`），不吃 z——第四轮已经证明 z 在真机上不可靠。
+
+### 20.4 落地位置（`index.html`）
+
+| 位置 | 改动 |
+| --- | --- |
+| CONFIG（约 4756 行后） | `heartHoldMs: 300` / `heartPinchRatio: 0.13` / `heartToBase: 1.20` |
+| `HIT_MS` | `finger_heart: 1600` |
+| `GESTURE_LABEL` | `finger_heart: "比心 · 爱心烟花"` |
+| 新增 `GESTURE_KEY` | `{ open_palm:"palm", fist:"fist", peace:"peace", finger_heart:"heart" }` |
+| 构造 | `this.hold = { fist: 0, peace: 0, heart: 0 }`；`this.cooldown = { palm:0, fist:0, peace:0, heart:0 }` |
+| `classify()` | `heartLike = ratio < heartPinchRatio && toBase < heartToBase && idxOut > -0.05`；`this.hold.heart` 存起始时间戳（与 fist/peace 同款毫秒去抖） |
+| 优先级 | `if (hold.heart && now - hold.heart >= heartHoldMs) gesture = "finger_heart";` 排在最前，张手/拳/剪刀依次让位 |
+| 冷却键 | `const gk = GESTURE_KEY[gesture]; cd[gk] = now + (HIT_MS[gesture] \|\| 1200)` —— 手势名与冷却键不再同名 |
+| `bind()` | `case "finger_heart": if (!engine.ignited) engine.ignite(); engine.launchFirework(0.6, 5.35, -2.6, "heart", [1.75, 0.24, 0.56]); break;` |
+| `publishPointer()` | `pinchNow` 增加 `&& !heartNow`，否则比心会顺手把光标捏一下、可能误开礼盒 |
+
+`heartLike` 刻意**不吃 `pinchGuard`**：比心本身就是「拇指食指靠近」，加 guard 会互相抵消。
+
+`launchFirework(x, y, z, kind, palette)` 是引擎既有接口，`kind = "heart"` 早已实现（粒子按心形采样），所以这里只是换了触发源。
+
+### 20.5 fixture 分离（IMAGE 模式 / CPU 委托）
+
+| fixture | `d48/palmScale` | `d(8,3)/d(4,3)` | `idxOut` | 判定 |
+| --- | --- | --- | --- | --- |
+| 合成比心 1872×1248 | **0.04** | **0.90** | +0.439 | `finger_heart` |
+| 真机捏取 922×526 | 0.20 | **1.65** | +0.443 | 捏取 |
+| 真机握拳 934×548 | 0.25 | 1.83 | −0.302 | 握拳 |
+| 合成张手 1086×1448 | 0.99 | 4.60 | +0.838 | 张开手掌 |
+
+`toBase` 在比心（0.90）与捏取（1.65）之间留了 0.75 的间隙，阈值取 1.20 两侧各有 30% / 27% 余量；`idxOut > -0.05` 只是把拳头挡在门外（拳头 `toBase` 也在 1.8 左右，不加这条不会误判，但加了更稳）。
+
+### 20.6 mock 摄像头回归
+
+序列：比心 2.6 s → 捏取 2.6 s → 握拳 3.2 s → 张手 2.6 s，采样 `window.__luminaGesture.gesture / pinching`：
+
+| 段 | 结果 |
+| --- | --- |
+| 比心 | `gesture: finger_heart`（5959 ms）、`pinching: false`、`ignite: 1` |
+| 捏取 | `pinching: true`（9105 ms），未触发比心 |
+| 握拳 | `gesture: fist`（13430 ms）、`scatter: 1` |
+| 张手 | `gesture: open_palm`（17031 ms）、`salvo: 1` |
+
+四路互不串，0 console 错误。截图见 `gesture-heart-firework.png`（比心触发的爱心烟花）。
+
+> 计数不能用 hook `engine.launchFirework`——引擎自身的开场烟花也会走这个函数（张手段曾把计数从 1 刷到 6）。要采样 `__luminaGesture.gesture` 的状态变化。
+
+### 20.7 测试台同步（`gesture-lab.html`）
+
+- `CFG` 增 `heartPinchRatio: 0.13` / `heartToBase: 1.20`；`PARAM_ROWS` 同步两项，启动时与主页比对
+- 新增 `fingerHeart(lm, palmScale)`；读数表增「比心 贴合 / 交叉」「判定 fingerHeart」两行，`heartLike` 为真时标注「交叉成心」，只贴合不交叉时提示「更像捏取」
+- `hold.heart >= 5`（≈330 ms @15 Hz）判定，与主页 `heartHoldMs 300` 对齐；手势名与主页一致取 `finger_heart`
+- 预设增「比心」项，`dots` 显示 `d(8,3)/d(4,3) < 1.2`
+- `pinching` 增加 `&& !heartLike`，与主页同一规则
+
+**两个新坑**：
+
+1. **GPU delegate 第二次静默失效**：同一张比心图，`cpu960 / cpu1280` 各检出 1 只手，`gpu960 / gpu1280` 都是 0，且不报错。测试台原先写死 `delegate: 'GPU'`，于是比心图恒显示「未检测到手」。已改成 `CPU`（与主页一致）。
+2. **长边 640 太小**：截图里手常常只占画面一角，缩到 640 后直接检不出。改成 960，并把 `minHandDetectionConfidence / minTrackingConfidence` 从 0.6 降到 0.3——测试台是诊断工具，不该复现主页那层保守门槛。
+
+四夹具在测试台上的实测（图片模式 4–5 fps）：
+
+| 图 | 读数 | 手势 |
+| --- | --- | --- |
+| 比心 | `0.052 / 0.89`，`fingerHeart true` | 比心 |
+| 捏取 | `0.200 / 1.65`，`false` | 捏取（`pinching true`） |
+| 握拳 | `0.250 / 1.82`，`false` | 握拳 |
+| 张手 | `0.998 / 4.54`，`false` | 张开手掌 |
+
+### 20.8 限制与回退
+
+- **手掌必须完整入画**（掌根 + 五指），否则 MediaPipe 直接不出点，任何判据都无从下手。对着镜头做比心时要离远一点，让手腕也进画面。
+- 比心需保持约 0.3 s；触发后冷却 1.6 s，避免连发。
+- 比心与捏取只差「交叉 / 越过」，手型介于两者之间时会飘，属正常；`toBase` 是最有效的旋钮。
+- 回退带：
+
+| 参数 | 安全区间 | 说明 |
+| --- | --- | --- |
+| `heartPinchRatio` | 0.09 – 0.16 | 高 → 指尖离得稍远也算比心（可能吃进松捏取）；低 → 必须贴紧 |
+| `heartToBase` | 1.05 – 1.45 | 高 → 更容易判比心（食指越过一点也算）；低 → 只认标准交叉 |
+| `heartHoldMs` | 240 – 380 | 与 `fistHoldMs` 同量级，低易抖、高要等 |

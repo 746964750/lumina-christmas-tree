@@ -183,15 +183,18 @@
       <tr><td>捏取比 d(4,8)/掌心宽</td><td id="v-pinch">—</td></tr>
       <tr><td colspan="2">
         <div class="bar"><i id="bar-pinch" style="width:0%"></i><b id="mark-enter"></b></div>
-        <div class="muted">左端 0 · 黄线 pinchEnter <span id="t-enter">0.46</span> · 越靠左越接近捏合</div>
+        <div class="muted">左端 0 · 黄线 pinchEnter <span id="t-enter">0.55</span> · 越靠左越接近捏合</div>
       </td></tr>
       <tr><td>食指前伸 indexUp</td><td id="v-index">—</td></tr>
       <tr><td>四指蜷曲 curlAvg</td><td id="v-curl">—</td></tr>
-      <tr><td>食指凸出 asym</td><td id="v-asym">—</td></tr>
+      <tr><td>食指凸出 asym<span class="muted"> 仅参考</span></td><td id="v-asym">—</td></tr>
+      <tr><td>食指外伸 idxOut<span class="muted"> 拳/捏主判据</span></td><td id="v-idxout">—</td></tr>
       <tr><td>判定 fistLike</td><td id="v-fistlike">—</td></tr>
       <tr><td>d(4,8) 原始距离</td><td id="v-d48">—</td></tr>
       <tr><td>掌心宽 palmScale</td><td id="v-palm">—</td></tr>
       <tr><td>拇指 d(4,17)/掌心宽</td><td id="v-thumb">—</td></tr>
+      <tr><td>比心 贴合 / 交叉<span class="muted"> d48/掌宽 · d(8,3)/d(4,3)</span></td><td id="v-heart">—</td></tr>
+      <tr><td>判定 fingerHeart</td><td id="v-heartlike">—</td></tr>
       <tr><td>判定 pinching</td><td id="v-pinching">—</td></tr>
       <tr><td>置信度 / 手性</td><td id="v-conf">—</td></tr>
       <tr><td>检测帧率</td><td id="v-fps">—</td></tr>
@@ -242,12 +245,15 @@
 
 const CFG = {
   AR: 16 / 9,
-  pinchEnter: 0.46,
-  pinchExit: 0.78,
+  pinchEnter: 0.55,
+  pinchExit: 0.85,
   pinchGuardMs: 420,
-  /* 拳/捏分离（v2 判据）：握拳四指一起蜷 asym ≈ 0，捏取只有食指伸出去 asym 大 */
-  asymPinch: 0.22,
-  asymFist: 0.18,
+  /* 拳/捏分离（v3 判据）：看食指有没有伸出去（idxOut），不看四指掩码也不吃 z 噪声 */
+  idxOutPinch: 0.35,
+  idxOutFist: 0.10,
+  /* 比心：拇指食指尖「交叉」而不是「相对捏住」，d(8,3)/d(4,3) < 1 才算交叉 */
+  heartPinchRatio: 0.13,
+  heartToBase: 1.20,
   curlFist: 0.85,
   curlOpen: 0.95,
   distGain: 2.6,
@@ -324,6 +330,22 @@ function curlShape(lm, palmScale) {
   const avg = (c[0] + c[1] + c[2] + c[3]) / 4;
   const asym = c[0] - (c[1] + c[2] + c[3]) / 3;
   return { c, avg, asym };
+}
+
+/* 食指相对掌指关节向外伸出多少（纯 2D，掌心宽归一化）：
+   握拳 −0.22~−0.31（指尖卷回掌心）、捏取 +0.47~+0.52（食指前伸）、张手 +0.84。
+   这是拳与捏之间唯一留出 3 倍以上余量的量。 */
+function indexOut(lm, palmScale) {
+  return (dist(lm[8], lm[0]) - dist(lm[5], lm[0])) / palmScale;
+}
+
+/* 比心（拇指与食指交叉成心）与捏取（两指尖相对靠拢）的几何差别：
+   交叉时食指尖落在拇指 IP(3) → 指尖(4) 这一段上，dist(8,3) 比 dist(4,3) 还短；
+   捏取时食指尖越过拇指尖，比值 > 1.5。实测比心 0.90 / 捏取 1.65。 */
+function fingerHeart(lm, palmScale) {
+  const d48 = dist(lm[4], lm[8]);
+  const d43 = dist(lm[4], lm[3]) || 1e-6;
+  return { ratio: d48 / palmScale, toBase: dist(lm[8], lm[3]) / d43 };
 }
 
 function fingerRatios(lm) {
@@ -460,7 +482,7 @@ function log(html) {
 
 /* ---------------- 判定结果渲染 ---------------- */
 
-const GESTURE_LABEL = { open_palm: '张开手掌', fist: '握拳', peace: '剪刀手', pinch: '捏取' };
+const GESTURE_LABEL = { open_palm: '张开手掌', fist: '握拳', peace: '剪刀手', pinch: '捏取', finger_heart: '比心' };
 
 function renderReadout(m) {
   const g = $('gesture');
@@ -470,7 +492,8 @@ function renderReadout(m) {
     for (const b of document.querySelectorAll('.bit')) { b.classList.remove('on'); b.lastChild.textContent = '–'; }
     $('v-pinch').textContent = $('v-index').textContent = $('v-d48').textContent = '—';
     $('v-palm').textContent = $('v-thumb').textContent = $('v-pinching').textContent = '—';
-    $('v-curl').textContent = $('v-asym').textContent = $('v-fistlike').textContent = '—';
+    $('v-curl').textContent = $('v-asym').textContent = $('v-idxout').textContent = $('v-fistlike').textContent = '—';
+    $('v-heart').textContent = $('v-heartlike').textContent = '—';
     $('bar-pinch').style.width = '0%';
     return;
   }
@@ -489,7 +512,7 @@ function renderReadout(m) {
   const ratio = m.pinchRatio;
   $('v-pinch').innerHTML = ratio.toFixed(3) +
     (m.pinching ? ' <span class="tag pass">已捏合</span>'
-                : ratio < CFG.pinchEnter ? ' <span class="tag warn">距离够近但 asym 不足（更像握拳）</span>' : '');
+                : ratio < CFG.pinchEnter ? ' <span class="tag warn">距离够近但 idxOut 不足（更像握拳）</span>' : '');
   $('bar-pinch').style.width = Math.min(100, (ratio / 1.2) * 100).toFixed(1) + '%';
   $('mark-enter').style.left = Math.min(100, (CFG.pinchEnter / 1.2) * 100).toFixed(1) + '%';
 
@@ -501,9 +524,16 @@ function renderReadout(m) {
                               : m.curlAvg > CFG.curlOpen ? ' <span class="tag pass">四指张开</span>' : '');
   /* asym 是拳/捏的主判据：拳 ≈ 0（四指同步蜷），捏 +0.2 以上（只有食指伸出去）。
      真机实测握拳 +0.03~+0.09、捏取 +0.31~+0.39、张手 −0.15 量级。 */
+  /* asym 已降级为参考量：真机捏取只给到 0.196，低于任何安全阈值，不能当闸 */
   $('v-asym').innerHTML = (m.asym >= 0 ? '+' : '') + m.asym.toFixed(3) +
-    (m.asym >= CFG.asymPinch ? ' <span class="tag pass">食指凸出（捏）</span>'
-      : m.asym < CFG.asymFist ? ' <span class="tag warn">四指同步（拳）</span>' : '');
+    ' <span class="tag">形状差值，判定不用它</span>';
+  $('v-idxout').innerHTML = (m.idxOut >= 0 ? '+' : '') + m.idxOut.toFixed(3) +
+    (m.idxOut >= CFG.idxOutPinch ? ' <span class="tag pass">食指伸出（捏/张手）</span>'
+      : m.idxOut < CFG.idxOutFist ? ' <span class="tag warn">食指卷回（拳）</span>' : '');
+  $('v-heart').innerHTML = m.heartRatio.toFixed(3) + ' / ' + m.heartToBase.toFixed(2) +
+    (m.heartLike ? ' <span class="tag pass">交叉成心</span>'
+                 : m.heartRatio < CFG.heartPinchRatio ? ' <span class="tag warn">贴住了但没交叉（更像捏取）</span>' : '');
+  $('v-heartlike').innerHTML = m.heartLike ? '<span class="tag pass">true</span>' : '<span class="tag fail">false</span>';
   $('v-fistlike').innerHTML = m.fistLike
     ? '<span class="tag pass">true</span>'
     : '<span class="tag fail">false</span>';
@@ -527,6 +557,7 @@ const PRESETS = [
   { key: 'fist',      label: '握拳',     expect: '0000', hint: '四指全收 · 星爆' },
   { key: 'peace',     label: '剪刀手',   expect: '1100', hint: '食+中 · 换主题' },
   { key: 'pinch',     label: '捏取',     expect: null,   hint: '食指前伸 + 拇指靠近' },
+  { key: 'finger_heart', label: '比心',  expect: null,   hint: '拇指食指尖交叉 · 爱心烟花' },
 ];
 let preset = null;
 
@@ -536,7 +567,10 @@ function buildPresets() {
     const b = document.createElement('button');
     b.className = 'preset';
     b.dataset.key = p.key;
-    b.innerHTML = `<span>${p.label}</span><span class="dots">${p.expect ? '四指 ' + p.expect : 'pinchEnter < ' + CFG.pinchEnter}</span>`;
+    const dots = p.expect ? '四指 ' + p.expect
+      : p.key === 'finger_heart' ? 'd(8,3)/d(4,3) < ' + CFG.heartToBase
+      : 'pinchEnter < ' + CFG.pinchEnter;
+    b.innerHTML = `<span>${p.label}</span><span class="dots">${dots}</span>`;
     b.title = p.hint;
     b.addEventListener('click', () => {
       preset = p;
@@ -553,13 +587,16 @@ function checkPreset(m) {
   const v = $('verdict');
   if (!preset || !m) return;
   let ok = false, detail = '';
-  if (preset.key === 'pinch') {
+  if (preset.key === 'finger_heart') {
+    ok = m.heartLike;
+    detail = `heartLike=${m.heartLike}（贴合 ${m.heartRatio.toFixed(3)} < ${CFG.heartPinchRatio}、交叉 ${m.heartToBase.toFixed(2)} < ${CFG.heartToBase}）`;
+  } else if (preset.key === 'pinch') {
     ok = m.pinching;
-    detail = `pinching=${m.pinching}（ratio ${m.pinchRatio.toFixed(3)} / asym ${m.asym.toFixed(3)}，需 ≥ ${CFG.asymPinch}）`;
+    detail = `pinching=${m.pinching}（ratio ${m.pinchRatio.toFixed(3)} / idxOut ${m.idxOut.toFixed(3)}，需 ≥ ${CFG.idxOutPinch}）`;
   } else if (preset.key === 'fist') {
     /* 真机握拳 mask 常给 01111，只看掩码会永远 ✗；以 fistLike 为准，掩码兼容保留 */
     ok = m.fistLike || m.mask.slice(1) === preset.expect;
-    detail = `fistLike=${m.fistLike}（curlAvg ${m.curlAvg.toFixed(3)} < ${CFG.curlFist}、asym ${m.asym.toFixed(3)} < ${CFG.asymFist}）；四指 ${m.mask.slice(1)}`;
+    detail = `fistLike=${m.fistLike}（curlAvg ${m.curlAvg.toFixed(3)} < ${CFG.curlFist}、idxOut ${m.idxOut.toFixed(3)} < ${CFG.idxOutFist}）；四指 ${m.mask.slice(1)}`;
   } else {
     const four = m.mask.slice(1);
     ok = four === preset.expect;
@@ -591,30 +628,42 @@ function consume(result, now) {
   const thumbRatio = dist(lm[4], lm[17]) / palmScale;
   const indexUp    = indexExtended(lm);          /* 仅留调试对照，已不参与判定 */
   const shape      = curlShape(lm, palmScale);
+  const idxOut     = indexOut(lm, palmScale);     /* 拳/捏主判据：食指伸出量（纯 2D） */
   const curlAvg    = shape.avg;
   const asym       = shape.asym;
   /* v2 判据：四指掩码在真机/截图/视频三种路径下互相矛盾（真机握拳给 01111、
      真机捏取给 11111、合成图都 10000），不可作判据。改用形状量：
-       pinching = 拇指食指够近 且 食指明显凸出
-       fistLike = 四指都收 且 四指蜷得一样齐                                 */
-  const pinching   = pinchRatio < CFG.pinchEnter && asym >= CFG.asymPinch;
-  const fistLike   = curlAvg < CFG.curlFist && asym < CFG.asymFist;
+       pinching = 拇指食指够近 且 食指确实伸在外面（idxOut 大）
+       fistLike = 四指都收 且 食指也卷回来了（idxOut 小）
+     这段块注释必须闭合：一旦漏掉，后面几行声明会被整段吞掉，
+     于是 const m 里引用 pinching 直接 ReferenceError，被 detectOnce 的
+     catch 吃掉后表现为「fps 恒 0、读数全是破折号」。 */
+  /* 比心：先算，再决定 pinching —— 比心也满足「拇指食指尖靠近」，
+     不排除的话测试台会把它显示成捏取，主页面那边也用同一条规则。 */
+  const hs         = fingerHeart(lm, palmScale);
+  const heartRatio = hs.ratio;
+  const heartLike  = heartRatio < CFG.heartPinchRatio && hs.toBase < CFG.heartToBase && idxOut > -0.05;
+  const pinching   = pinchRatio < CFG.pinchEnter && idxOut >= CFG.idxOutPinch && !heartLike;
+  const fistLike   = curlAvg < CFG.curlFist && idxOut < CFG.idxOutFist;
 
   /* 只有 4 个手势，主页面靠 hold 帧数去抖；这里用同一套帧数阈值（4 / 6 帧 ≈ 270 / 400 ms @15 Hz） */
   const four = mask.slice(1);
   hold.fist  = fistLike ? hold.fist + 1 : 0;
   hold.peace = four === '1100' ? hold.peace + 1 : 0;
+  hold.heart = heartLike ? hold.heart + 1 : 0;
   let gesture = null;
   /* 捏取时食指弯成 C 形，tip→PIP 仍可能大于 PIP→MCP，mask 给 1111；
      张手时 curlAvg 远高于 curlOpen。两个条件都放行才算张开手掌。 */
-  const palmSuppressed = (four === '1111' || curlAvg > CFG.curlOpen) && pinchRatio <= CFG.pinchExit;
-  if ((four === '1111' || curlAvg > CFG.curlOpen) && !palmSuppressed) gesture = 'open_palm';
+  const palmShape      = four === '1111' || curlAvg > CFG.curlOpen;   // 形状像张手
+  const palmSuppressed = palmShape && pinchRatio <= CFG.pinchExit;    // 但手指够近 → 是捏取
+  if (hold.heart >= 5) gesture = 'finger_heart';        /* ≈330 ms @15 Hz，与主页 heartHoldMs 300 对齐 */
+  else if (palmShape && !palmSuppressed) gesture = 'open_palm';
   else if (hold.fist >= 4) gesture = 'fist';
   else if (hold.peace >= 6) gesture = 'peace';
 
   const m = {
     mask, gesture, pinchRatio, d48, palmScale, thumbRatio, indexUp, pinching, palmSuppressed,
-    curlAvg, asym, fistLike,
+    curlAvg, asym, idxOut, fistLike, heartRatio, heartToBase: hs.toBase, heartLike,
     score: result.handednesses && result.handednesses[0] ? result.handednesses[0][0].score : null,
     handed: result.handednesses && result.handednesses[0] ? result.handednesses[0][0].categoryName : null,
   };
@@ -633,7 +682,7 @@ function consume(result, now) {
   simStep(pinching, now);
 }
 
-const hold = { fist: 0, peace: 0 };
+const hold = { fist: 0, peace: 0, heart: 0 };
 
 /* ---------------- 输入：摄像头 ---------------- */
 
@@ -686,7 +735,7 @@ img.onerror = () => log('<s>图片解码失败</s>');
 function drawImageToWork() {
   /* 画布跟着图片比例走（长边封顶 640）：竖幅手型照不再被压进 16:9 里缩成一小块，
      截图里两只手的情况也能靠比例还原出更可信的 z。 */
-  const MAX = 640;
+  const MAX = 960;   /* 截图里手常常只占画面一角，640 会让手小到检不出来 */
   const s = Math.min(1, MAX / Math.max(img.naturalWidth, img.naturalHeight));
   const W = Math.max(160, Math.round(img.naturalWidth * s));
   const H = Math.max(160, Math.round(img.naturalHeight * s));
@@ -788,11 +837,15 @@ async function boot() {
     const vision = await import(CDN + '/vision_bundle.mjs');
     const fileset = await vision.FilesetResolver.forVisionTasks(CDN + '/wasm');
     landmarker = await vision.HandLandmarker.createFromOptions(fileset, {
-      baseOptions: { modelAssetPath: MODEL, delegate: 'GPU' },
+      /* 与主页一致用 CPU：GPU delegate 在这里会「静默返回 0 只手」（同一个比心截图
+         CPU 能检出、GPU 检不出，且不报错），诊断工具最怕这种静默差异。 */
+      baseOptions: { modelAssetPath: MODEL, delegate: 'CPU' },
       runningMode: 'IMAGE',            // 两种输入都先画进 work 画布，统一走 IMAGE
       numHands: 1,
-      minHandDetectionConfidence: 0.6,
-      minTrackingConfidence: 0.6,
+      /* 测试台是「诊断」而不是「复现主页门的强度」，置信度放到 0.3：
+         截图里手可能离得远或部分出画，0.6 会直接检不到，读数全空。 */
+      minHandDetectionConfidence: 0.3,
+      minTrackingConfidence: 0.3,
     });
     $('chip-model').textContent = '模型就绪';
     $('chip-model').className = 'chip ok';
@@ -814,8 +867,10 @@ const PARAM_ROWS = [
   ['pinchGuardMs', 'CFG.pinchGuardMs', 420,  '捏取后抑制握拳/剪刀手的余温'],
   ['distGain',     'CFG.distGain',     2.6,  '推拉灵敏度'],
   ['pushSpeed',    'CFG.pushSpeed',    0.42, '推拉死区（掌心宽变化率 /s）'],
-  ['asymPinch',    'CFG.asymPinch',    0.22, '捏取的食指凸出下限'],
-  ['asymFist',     'CFG.asymFist',     0.18, '握拳的食指凸出上限'],
+  ['idxOutPinch',  'CFG.idxOutPinch',  0.35, '捏取的食指伸出下限'],
+  ['idxOutFist',   'CFG.idxOutFist',   0.10, '握拳的食指伸出上限'],
+  ['heartPinchRatio', 'CFG.heartPinchRatio', 0.13, '比心的指尖贴合上限'],
+  ['heartToBase',  'CFG.heartToBase',  1.20, '比心的交叉判据上限（d83/d43 < 1 才算交叉）'],
   ['curlFist',     'CFG.curlFist',     0.85, '握拳的四指蜷曲上限'],
   ['curlOpen',     'CFG.curlOpen',     0.95, '张开手掌的四指蜷曲下限'],
 ];
