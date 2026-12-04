@@ -67,55 +67,6 @@ body.hud-hidden .hud-layer {
               transform 0.55s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* ---- Top-Left Subtle Cinematic Telemetry ---- */
-.hud-top-left {
-  position: fixed;
-  top: 22px;
-  left: 26px;
-  z-index: 20;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  pointer-events: none;
-  font-family: "Cinzel", "Georgia", serif;
-  font-size: 11.5px;
-  letter-spacing: 0.28em;
-  text-transform: uppercase;
-  color: rgba(220, 236, 255, 0.68);
-  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.75);
-}
-
-.hud-pulse-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #4ef2b8;
-  box-shadow: 0 0 10px rgba(78, 242, 184, 0.9);
-  animation: dotPulse 2.4s ease-in-out infinite;
-}
-
-.hud-pulse-dot.paused {
-  background: #ffbf66;
-  box-shadow: 0 0 10px rgba(255, 191, 102, 0.85);
-  animation: none;
-}
-
-@keyframes dotPulse {
-  0%, 100% { opacity: 0.45; transform: scale(0.85); }
-  50% { opacity: 1; transform: scale(1.18); }
-}
-
-.hud-sep {
-  opacity: 0.35;
-}
-
-.hud-theme-tag {
-  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
-  letter-spacing: 0.12em;
-  font-size: 11px;
-  color: rgba(200, 224, 255, 0.52);
-}
-
 /* ---- Ethereal Click-to-Ignite Opening Ritual Overlay ---- */
 .ignite-overlay {
   position: fixed;
@@ -729,16 +680,6 @@ body.hud-hidden .restore-hud-hint:hover {
 <body>
   <!-- Full-Viewport WebGL2 HDR Scene Canvas -->
   <canvas id="scene-canvas" aria-label="极夜星河3D圣诞树"></canvas>
-
-  <!-- Subtle Top-Left Cinematic Telemetry -->
-  <header class="hud-top-left hud-layer">
-    <span id="hud-pulse-dot" class="hud-pulse-dot"></span>
-    <span>LUMINA NOËL</span>
-    <span class="hud-sep">·</span>
-    <span id="hud-time">00 S</span>
-    <span class="hud-sep">·</span>
-    <span id="hud-theme-tag" class="hud-theme-tag">极夜紫晶</span>
-  </header>
 
   <!-- Ethereal Click-to-Ignite Opening Ritual Overlay -->
   <div id="ignite-overlay" class="ignite-overlay" aria-label="点击点亮圣诞树">
@@ -4328,9 +4269,6 @@ window.LuminaEngine = (function () {
 
   function bootApp() {
     const canvas = document.getElementById('scene-canvas');
-    const elTime = document.getElementById('hud-time');
-    const elPulseDot = document.getElementById('hud-pulse-dot');
-    const elThemeTag = document.getElementById('hud-theme-tag');
     const elGreetingStage = document.getElementById('greeting-stage');
     const elGreetingTitle = document.getElementById('greeting-title');
     const elGreetingDed = document.getElementById('greeting-dedication');
@@ -4414,8 +4352,6 @@ window.LuminaEngine = (function () {
         yearText: cfg.year,
         themeId: cfg.theme,
         onSeqUpdate: (seqSec, fps, count, isLit) => {
-          const secs = Math.floor(seqSec);
-          elTime.textContent = isLit ? `${String(secs).padStart(2, '0')} S` : 'READY';
           if (modalCode.classList.contains('open')) {
             specFps.textContent = `${fps} FPS`;
             specParticles.textContent = count.toLocaleString();
@@ -4470,8 +4406,6 @@ window.LuminaEngine = (function () {
 
     function syncThemeUI(id) {
       cfg.theme = id;
-      const meta = window.LuminaEngine.THEMES[id];
-      elThemeTag.textContent = meta ? meta.name : '极夜紫晶';
       elThemeGem.style.background = THEME_GEMS[id] || THEME_GEMS.aurora;
       themeOptions.forEach(opt => {
         opt.classList.toggle('selected', opt.dataset.theme === id);
@@ -4513,7 +4447,6 @@ window.LuminaEngine = (function () {
       btnPause.classList.remove('active');
       btnPause.querySelector('.btn-label').textContent = '暂停';
       btnScatter.classList.remove('active-gold');
-      elPulseDot.classList.remove('paused');
       window.LuminaAudio.setEnabled(false);
       btnSound.classList.remove('active');
       showToast('✦ 已重置至待点亮状态 · 点击屏幕重新点亮');
@@ -4528,7 +4461,6 @@ window.LuminaEngine = (function () {
       const paused = engine.togglePause();
       btnPause.classList.toggle('active', paused);
       btnPause.querySelector('.btn-label').textContent = paused ? '继续' : '暂停';
-      elPulseDot.classList.toggle('paused', paused);
     }
     btnPause.addEventListener('click', handlePauseToggle);
 
