@@ -675,6 +675,81 @@ body.hud-hidden .restore-hud-hint:hover {
   }
 }
 
+/* ---- 比心 · 场景爱心动效辅助层 ----
+   爱心本体不在这里：圣诞树右上方那颗 3D 星云心由引擎 heartParticles 直接渲染，
+   本层只负责绽放瞬间的冲击环 / 中心闪光，以及一路抛洒的粒子画布。
+   两者都是 pointer-events:none，绝不抢场景的拖拽与点击。 */
+:root {
+  --hrt-core: #fff3fa;
+  --hrt-deep: #ff6aa6;
+  --hrt-glow: rgba(255, 122, 176, 0.78);
+  --hrt-glow-soft: rgba(255, 122, 176, 0.32);
+  --hrt-gold: #ffd39a;
+}
+
+.heart-stage {
+  position: fixed;
+  inset: 0;
+  z-index: 22;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.5s ease;
+}
+
+body.heart-live .heart-stage {
+  opacity: 1;
+}
+
+/* 冲击环 / 中心闪光：圆心落在视口正中（绽放点就是屏幕正中）。
+   定位用 left/top 50% + 负 margin，不用 translate(-50%,-50%)——
+   Web Animations 会整段覆写 transform，居中只能靠 margin。 */
+.heart-ring {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 30vmin;
+  height: 30vmin;
+  margin: -15vmin 0 0 -15vmin;
+  border-radius: 50%;
+  border: 1.4px solid var(--hrt-glow);
+  box-shadow: 0 0 18px var(--hrt-glow-soft), inset 0 0 18px var(--hrt-glow-soft);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.heart-flash {
+  position: absolute;
+  left: var(--fl-x, 50%);
+  top: var(--fl-y, 50%);
+  width: 16vmin;
+  height: 16vmin;
+  margin: -8vmin 0 0 -8vmin;
+  border-radius: 50%;
+  background: radial-gradient(circle,
+    rgba(255, 250, 253, 0.95) 0%,
+    rgba(255, 158, 202, 0.55) 34%,
+    rgba(255, 120, 176, 0) 70%);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.heart-fx {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 23;
+  pointer-events: none;
+}
+
+@media (max-width: 820px) {
+  .heart-ring {
+    width: 34vmin;
+    height: 34vmin;
+    margin: -17vmin 0 0 -17vmin;
+  }
+}
+
 </style>
 </head>
 <body>
@@ -707,6 +782,8 @@ body.hud-hidden .restore-hud-hint:hover {
     <span>·</span>
     <span><kbd>M</kbd> 星爆</span>
     <span>·</span>
+    <span><kbd>B</kbd> 比心</span>
+    <span>·</span>
     <span>点击放烟花 · 拖拽旋转</span>
   </aside>
 
@@ -729,6 +806,13 @@ body.hud-hidden .restore-hud-hint:hover {
         <path d="M12 3l2.1 5.9L20 11l-5.9 2.1L12 19l-2.1-5.9L4 11l5.9-2.1L12 3z"/>
       </svg>
       <span>星爆</span>
+    </button>
+
+    <button id="btn-heart" class="pill-btn" title="比心：爱心飞向屏幕中央旋转绽放 (B)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/>
+      </svg>
+      <span>比心</span>
     </button>
 
     <button id="btn-replay" class="pill-btn" title="重播完整极光开场 (R)">
@@ -773,6 +857,14 @@ body.hud-hidden .restore-hud-hint:hover {
       <span>源码</span>
     </button>
   </nav>
+
+  <!-- 比心 · 绽放辅助层：爱心本体由 3D 场景粒子驱动，这里只有冲击环/闪光与粒子画布 -->
+  <div id="heart-stage" class="heart-stage">
+    <span id="heart-ring-b" class="heart-ring"></span>
+    <span id="heart-ring-a" class="heart-ring"></span>
+    <span id="heart-flash" class="heart-flash"></span>
+  </div>
+  <canvas id="heart-fx" class="heart-fx" aria-hidden="true"></canvas>
 
   <!-- Subtle Restore Button when in Pure Cinema Mode -->
   <div class="restore-hud-hint">
@@ -2301,6 +2393,12 @@ window.LuminaEngine = (function () {
       // [x, y, z, r, g, b, a, size, type, phase]
       this.STRIDE_FLOATS = 10;
       this.MAX_PARTICLES = 64000;
+
+      /* 比心动效接管口：null 时爱心按原生时序长在右上天空；
+         一旦被置为 {on:true, x,y,z,scale,spin,alpha,spread,ember,glow}，
+         _buildParticleBuffer() 第 7 段就改用这些值组装同一批 heartParticles ——
+         页面上始终只有同一颗爱心，没有第二份。 */
+      this.heartFx = null;
       this.vertexData = new Float32Array(this.MAX_PARTICLES * this.STRIDE_FLOATS);
 
       this._initGL();
@@ -3955,17 +4053,34 @@ window.LuminaEngine = (function () {
       }
 
       // ---- 7. 3D Sculpted Beating Heart Nebula (Upper-Right Sky + Mirrored Lake Reflection!) ----
-      if (heartReveal > 0.002) {
+      // 比心动效接管：heartFx.on 为真时，这颗心不再长在右上天空，而是按 heartFx 给的
+      // 世界坐标 / 自转 / 缩放 / 透明度 / 径向爆散在场景里移动（飞出、旋转、炸开、长回原位）。
+      // 未接管时 hfOn 为 false，下面的算式与原来逐字等价。
+      const hfOn = !!(this.heartFx && this.heartFx.on);
+      if (heartReveal > 0.002 || hfOn) {
         const easeH = 1.0 - Math.pow(1.0 - heartReveal, 3.0);
         // Realistic organic double-beat "lub-dub" pulse
         const beatPhase = (t * 0.92) % 1.0;
         const beat = Math.exp(-Math.pow((beatPhase - 0.14) * 14.0, 2.0)) * 0.068
                    + Math.exp(-Math.pow((beatPhase - 0.30) * 18.0, 2.0)) * 0.042;
-        const scaleH = (0.3 + 0.7 * easeH) * (1.0 + beat);
 
-        // Gentle floating 3D sway
-        const hRot = Math.sin(t * 0.65) * 0.28;
+        const HF = hfOn ? this.heartFx : null;
+        const scaleH = HF ? HF.scale * (1.0 + beat * 0.70)
+                          : (0.3 + 0.7 * easeH) * (1.0 + beat);
+
+        // Gentle floating 3D sway；接管时改成绕视线轴自转
+        const hRot = HF ? 0 : Math.sin(t * 0.65) * 0.28;
         const ch = Math.cos(hRot), sh = Math.sin(hRot);
+        const sp = HF ? HF.spin : 0;
+        const cs = Math.cos(sp), ss = Math.sin(sp);
+        const orgX = HF ? HF.x : 5.05;
+        const orgY = HF ? HF.y : 5.45;
+        const orgZ = HF ? HF.z : -2.55;
+        const baseAlpha = HF ? HF.alpha : heartReveal;
+        const spread = HF ? HF.spread : 0;
+        const emberMul = HF ? Math.min(3.0, HF.ember) : 1.0;
+        const glowMul = HF ? HF.glow : 1.0;
+        const bobY = HF ? 0 : Math.sin(t * 1.15) * 0.08;
 
         for (let i = 0; i < this.heartParticles.length; i++) {
           const hp = this.heartParticles[i];
@@ -3977,7 +4092,7 @@ window.LuminaEngine = (function () {
           let emberAlpha = 1.0;
           if (hp.emberRate > 0) {
             const ef = (t * hp.emberRate * 0.32 + hp.phase) % 1.0;
-            ly -= ef * 1.45;
+            ly -= ef * 1.45 * emberMul;
             lx += Math.sin(ef * 6.0 + hp.phase) * 0.16;
             emberAlpha = Math.sin(ef * Math.PI) * 0.72;
           }
@@ -3985,17 +4100,35 @@ window.LuminaEngine = (function () {
           const rx = lx * ch - lz * sh;
           const rz = lx * sh + lz * ch;
 
+          /* 接管自转：绕世界 Y 轴（竖直轴），在 X/Z 平面内旋转，Y 分量不变。
+             心形左右对称，所以转过 180° 仍是正面，途中会在 90°/270° 被厚度压窄，
+             形成一个「正面 → 侧转收窄 → 正面」的立体旋转节奏。 */
+          let ox = rx, oy = ly, oz = rz;
+          if (HF) {
+            const k = 1.0 + spread;
+            ox = (rx * cs - rz * ss) * k;
+            oz = (rx * ss + rz * cs) * k;
+            oy = ly * k;
+          }
+
           const col = hp.outer ? th.heartOuter : th.heartInner;
           const tw = 0.70 + 0.30 * Math.sin(t * 3.0 + hp.phase);
-          const beatGlow = 1.0 + beat * 3.8;
+          const beatGlow = (1.0 + beat * 3.8) * glowMul;
+
+          /* 侧视补光：绕 Y 轴自转到 90°/270° 时，心形本体在视线方向只剩
+             轮廓壳 ~0.15、填充 ~0.52 的厚度，正面那层 2.75 宽的图案被压成一根
+             细线。这里按 |cos(自转角)| 判断朝向，越接近侧面越把填充粒子的亮度
+             与尺寸提上去，让侧面仍是一团有体积的粒子云。正面时 sideLit=1，
+             算式与原版逐字等价。 */
+          const sideLit = HF ? 1.0 + (1.0 - Math.abs(cs)) * 1.9 : 1.0;
 
           push(
-            hp.cx + rx,
-            hp.cy + ly + Math.sin(t * 1.15) * 0.08,
-            hp.cz + rz,
+            orgX + ox,
+            orgY + oy + bobY,
+            orgZ + oz,
             col[0] * beatGlow, col[1] * beatGlow, col[2] * beatGlow,
-            heartReveal * emberAlpha * tw * (hp.outer ? 0.92 : 0.62),
-            hp.size * (1.0 + beat * 1.4),
+            Math.min(1.0, baseAlpha * emberAlpha * tw * (hp.outer ? 0.92 : 0.62) * sideLit),
+            hp.size * (1.0 + beat * 1.4) * (0.55 + 0.45 * sideLit),
             hp.type,
             hp.phase
           );
@@ -5948,6 +6081,711 @@ mount();
   } else {
     boot();
   }
+})();
+</script>
+
+<script>
+/* 比心 · 直接驱动场景里那颗 3D 粒子爱心
+   ------------------------------------------------------------------
+   爱心本体不是新做的：圣诞树右上方那颗「3D 星云心」由引擎的 heartParticles
+   （_buildHeartNebula 生成，中心 5.05 / 5.45 / -2.55）逐帧组装进 VBO 渲染。
+   本模块通过 engine.heartFx 写入「世界坐标 / 自转 / 缩放 / 透明度 / 径向爆散」，
+   由 _buildParticleBuffer() 第 7 段读取 —— 飞出去、转起来、炸开、长回原位的
+   始终是同一批粒子，页面上没有第二颗爱心。
+
+   五段：
+     P1 detach  260ms   原地收缩蓄力、亮度上扬
+     P2 fly     900ms   沿世界空间插值飞到「相机正前方 · 屏幕正中」并起转
+     P3 spin   1120ms   定点自转一整圈，同时加强下落余烬
+     P4 bloom   560ms   压缩蓄力 → 引燃 heart 型 3D 烟花 + 本体径向炸开 + 冲击环/闪光
+     P5 settle  780ms   回原位、透明度 0→1，重新长回圣诞树右上方
+
+   粒子画布只做拖尾与余烬，采样点来自爱心当前的三维投影。舞台与画布都是
+   pointer-events:none，不会吃掉场景的拖拽和点击。对外只暴露 window.LuminaHeart。 */
+(function () {
+  "use strict";
+
+  /* ---------------- 0. 常量 ---------------- */
+  var HOME = { x: 5.05, y: 5.45, z: -2.55 };
+
+  var T = { detach: 260, fly: 900, spin: 1120, windUp: 170, bloom: 560, gap: 80, settle: 780 };
+  var B = {
+    detach: T.detach,
+    spin0: T.detach + T.fly,
+    spin1: T.detach + T.fly + T.spin,
+    windUp: T.detach + T.fly + T.spin + T.windUp,
+    bloom: T.detach + T.fly + T.spin + T.windUp + T.bloom,
+    gap: T.detach + T.fly + T.spin + T.windUp + T.bloom + T.gap,
+    end: T.detach + T.fly + T.spin + T.windUp + T.bloom + T.gap + T.settle
+  };
+
+  /* reduced-motion 走独立短时间轴：不做飞行/自转，只原位淡出 → 闪一下 → 淡入。
+     总长压到 1.5s，避免中间出现 2s 的全黑空窗。 */
+  var RED_END = 1500;
+  var RED_BLOOM_AT = 180;
+
+  /* 心形轮廓（参数方程 × 外层 scale 0.086）的世界包围盒高度，
+     用来反推「飞多近才在屏幕上占到约 30vmin」。 */
+  var HEART_WORLD_H = 1.90;
+  var FALLBACK_PROJ_Y = 2.3559; /* 1 / tan(46° / 2) */
+
+  /* 自转写「圈数」，1 = 360°。改成绕世界 Y 轴后，一圈就是一次完整的
+     「正面 → 侧转收窄 → 背面（左右对称，与正面一致）→ 收窄 → 正面」，
+     所以收在 1.00 圈；再往上转只是把这个压缩节奏重复一遍，会变躁。
+     归位段不再转动，取消接管时也等价于 0°。 */
+  var SPIN = { flyEnd: 0.21, spinEnd: 0.96, windEnd: 0.98, bloomEnd: 1.00, home: 1.00 };
+
+  var FX = {
+    pool: 640,
+    trailRate: 118,
+    trailLife: [560, 1080],
+    trailSize: [2.0, 5.6],
+    trailGravity: 720,
+    trailDrag: 0.70,
+    burstDesk: 250,
+    burstMob: 160,
+    burstLife: [700, 1500],
+    burstSpeed: [200, 880],
+    burstGravity: 240,
+    burstDrag: 1.9,
+    burstSize: [2.2, 7.0]
+  };
+
+  var REDUCED = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  var TAU = Math.PI * 2;
+
+  function rand(a, b) { return a + Math.random() * (b - a); }
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function lerp(a, b, k) { return a + (b - a) * k; }
+  function easeInOut(k) { return k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2; }
+  function easeOut(k) { return 1 - Math.pow(1 - k, 3); }
+  function isMobile() { return window.innerWidth <= 820; }
+
+  function anim(el, frames, opts) {
+    if (!el || !el.animate) return null;
+    var o = { fill: "forwards" };
+    if (opts) for (var k in opts) o[k] = opts[k];
+    try { return el.animate(frames, o); } catch (e) { return null; }
+  }
+
+  /* ---------------- 1. DOM / 引擎 ---------------- */
+  var stage = null, flash = null, ringA = null, ringB = null, btn = null, canvas = null;
+  var engine = null;
+  var HF = null;
+
+  var state = "idle";
+  var t0 = 0;
+  var elapsed = 0;
+  var bloomed = false;
+  var needFadeIn = false;
+  var rafId = 0;
+  var handTimer = 0;
+
+  function pickEngine() {
+    var e = window.__lumina && window.__lumina.engine;
+    if (e && e !== engine) {
+      engine = e;
+      HF = engine.heartFx || null;
+    }
+    return engine;
+  }
+
+  function ensureFx() {
+    if (!engine) return null;
+    if (!engine.heartFx) {
+      engine.heartFx = {
+        on: false,
+        x: HOME.x, y: HOME.y, z: HOME.z,
+        scale: 1, spin: 0, alpha: 1, spread: 0, ember: 1, glow: 1
+      };
+    }
+    HF = engine.heartFx;
+    return HF;
+  }
+
+  /* ---------------- 2. 屏幕正中 ↔ 世界坐标 ---------------- */
+  var _tgt = { x: 0, y: 0, z: 0, d: 8, px: 0 };
+
+  function computeTarget() {
+    var H = window.innerHeight || 1;
+    var projY = (engine && engine.projMat && engine.projMat[5]) || FALLBACK_PROJ_Y;
+    var targetPx = Math.min(window.innerWidth, H) * 0.30;
+    var d = clamp((HEART_WORLD_H * projY * H) / (2 * Math.max(1, targetPx)), 4.0, 26.0);
+
+    var cp = (engine && engine.camPos) || [0, 2.05, 14.9];
+    var fx0 = -cp[0], fy0 = 3.38 - cp[1], fz0 = -cp[2];
+    var len = Math.sqrt(fx0 * fx0 + fy0 * fy0 + fz0 * fz0) || 1;
+    fx0 /= len; fy0 /= len; fz0 /= len;
+
+    _tgt.x = cp[0] + fx0 * d;
+    _tgt.y = cp[1] + fy0 * d;
+    _tgt.z = cp[2] + fz0 * d;
+    _tgt.d = d;
+    _tgt.px = (HEART_WORLD_H * projY * H) / (2 * d);
+    return _tgt;
+  }
+
+  var _pj = { x: 0, y: 0, w: 0, px: 0 };
+
+  /* 世界点 → 屏幕像素（与礼盒模块的 project() 同一套 viewProjMat） */
+  function project(x, y, z, worldH) {
+    var m = engine && engine.viewProjMat;
+    if (!m) return null;
+    var w = m[3] * x + m[7] * y + m[11] * z + m[15];
+    if (!(w > 0.06)) return null;
+    var cx = m[0] * x + m[4] * y + m[8] * z + m[12];
+    var cy = m[1] * x + m[5] * y + m[9] * z + m[13];
+    var H = window.innerHeight || 1;
+    var projY = (engine.projMat && engine.projMat[5]) || FALLBACK_PROJ_Y;
+    _pj.x = (cx / w * 0.5 + 0.5) * window.innerWidth;
+    _pj.y = (1 - (cy / w * 0.5 + 0.5)) * H;
+    _pj.w = w;
+    _pj.px = (worldH * projY * H) / (2 * w);
+    return _pj;
+  }
+
+  /* ---------------- 3. 时间线 ---------------- */
+  var _o = { x: 0, y: 0, z: 0, scale: 1, spin: 0, alpha: 1, spread: 0, ember: 1, glow: 1 };
+
+  function timeline(el, tgt) {
+    var o = _o;
+    o.spread = 0; o.ember = 1; o.glow = 1; o.alpha = 1; o.spin = 0;
+
+    if (el < B.detach) {
+      var e1 = easeInOut(el / T.detach);
+      o.x = HOME.x; o.y = HOME.y; o.z = HOME.z;
+      o.scale = 1 - 0.10 * e1;
+      o.glow = 1 + 0.9 * e1;
+      /* 爱心原生要 seqTime 15.4~17.2 才长出来。用户刚点亮就点比心时它还不可见，
+         这一小段顺手把它淡入，避免「凭空出现」。 */
+      if (needFadeIn) o.alpha = e1;
+
+    } else if (el < B.spin0) {
+      var e2 = easeInOut((el - B.detach) / T.fly);
+      o.x = lerp(HOME.x, tgt.x, e2);
+      o.y = lerp(HOME.y, tgt.y, e2);
+      o.z = lerp(HOME.z, tgt.z, e2);
+      o.scale = 0.90 + 0.10 * e2;
+      o.spin = SPIN.flyEnd * e2;
+      o.ember = 1 + 1.7 * e2;
+      o.glow = 1.9 - 0.7 * e2;
+
+    } else if (el < B.spin1) {
+      var k3 = (el - B.spin0) / T.spin;
+      o.x = tgt.x; o.y = tgt.y; o.z = tgt.z;
+      o.scale = 1 + Math.sin(k3 * Math.PI) * 0.05;
+      o.spin = SPIN.flyEnd + (SPIN.spinEnd - SPIN.flyEnd) * k3;
+      o.ember = 2.7;
+      o.glow = 1.2 + 0.3 * Math.sin(k3 * TAU);
+
+    } else if (el < B.windUp) {
+      var e4 = easeInOut((el - B.spin1) / T.windUp);
+      o.x = tgt.x; o.y = tgt.y; o.z = tgt.z;
+      o.scale = 1.05 - 0.21 * e4;
+      o.spin = SPIN.spinEnd + (SPIN.windEnd - SPIN.spinEnd) * e4;
+      o.ember = 2.7 + 0.3 * e4;
+      o.glow = 1.2 + 1.5 * e4;
+
+    } else if (el < B.bloom) {
+      var e5 = easeOut((el - B.windUp) / T.bloom);
+      o.x = tgt.x; o.y = tgt.y; o.z = tgt.z;
+      o.scale = 0.84 + 0.46 * e5;
+      o.spin = SPIN.windEnd + (SPIN.bloomEnd - SPIN.windEnd) * e5;
+      o.alpha = 1 - e5 * e5;
+      o.spread = 1.15 * e5;
+      o.ember = 3.0;
+      o.glow = 3.0 * (1 - e5 * e5);
+
+    } else if (el < B.gap) {
+      o.x = tgt.x; o.y = tgt.y; o.z = tgt.z;
+      o.alpha = 0; o.spread = 1.15; o.scale = 1.30;
+      o.spin = SPIN.bloomEnd; o.ember = 1;
+
+    } else {
+      var k6 = clamp((el - B.gap) / T.settle, 0, 1);
+      var e6 = easeInOut(k6);
+      o.x = lerp(tgt.x, HOME.x, e6);
+      o.y = lerp(tgt.y, HOME.y, e6);
+      o.z = lerp(tgt.z, HOME.z, e6);
+      o.scale = 1.30 - 0.30 * e6;
+      o.spin = SPIN.bloomEnd + (SPIN.home - SPIN.bloomEnd) * e6;
+      o.alpha = easeOut(clamp(k6 / 0.62, 0, 1));
+      o.spread = 1.15 * (1 - e6);
+      o.ember = 1;
+      o.glow = 1 + 0.6 * Math.sin(Math.PI * k6);
+    }
+    return o;
+  }
+
+  function reducedTimeline(el) {
+    var o = _o;
+    var k = clamp(el / RED_END, 0, 1);
+    o.x = HOME.x; o.y = HOME.y; o.z = HOME.z;
+    o.spin = 0; o.spread = 0; o.ember = 1; o.glow = 1; o.scale = 1;
+    /* 0~0.12 淡出，0.12~0.40 空窗（闪光从这里亮起），0.40 之后淡入。 */
+    o.alpha = k < 0.12 ? 1 - k / 0.12 : (k < 0.40 ? 0 : (k - 0.40) / 0.60);
+    return o;
+  }
+
+  function writeFx(o) {
+    if (!HF) return;
+    HF.on = true;
+    HF.x = o.x; HF.y = o.y; HF.z = o.z;
+    HF.scale = o.scale;
+    HF.spin = o.spin * TAU;
+    HF.alpha = o.alpha;
+    HF.spread = o.spread;
+    HF.ember = o.ember;
+    HF.glow = o.glow;
+  }
+
+  /* ---------------- 4. 粒子画布 ---------------- */
+  var fx = {
+    pool: [], cursor: 0, alive: 0, acc: 0,
+    emitting: false, unit: 1, raf: 0, last: 0,
+    w: 0, h: 0, cw: 0, ch: 0, ctx: null, sprites: [], pal: null
+  };
+
+  function makePool() {
+    fx.pool.length = 0;
+    for (var i = 0; i < FX.pool; i++) {
+      fx.pool.push({ alive: false, x: 0, y: 0, vx: 0, vy: 0, age: 0, life: 1000, size: 3, grav: 0, drag: 1, tw: 0, spr: null });
+    }
+    fx.cursor = 0;
+    fx.alive = 0;
+  }
+
+  function spawn() {
+    var p = fx.pool, n = p.length, i, idx;
+    for (i = 0; i < n; i++) {
+      idx = (fx.cursor + i) % n;
+      if (!p[idx].alive) { fx.cursor = (idx + 1) % n; return p[idx]; }
+    }
+    return null;
+  }
+
+  function clearFx() {
+    for (var i = 0; i < fx.pool.length; i++) fx.pool[i].alive = false;
+    fx.alive = 0;
+    fx.acc = 0;
+    if (fx.ctx) fx.ctx.clearRect(0, 0, fx.cw, fx.ch);
+  }
+
+  function resizeFx() {
+    if (!canvas) return;
+    var dpr = Math.min(isMobile() ? 1.5 : 2, window.devicePixelRatio || 1);
+    fx.cw = Math.max(1, window.innerWidth);
+    fx.ch = Math.max(1, window.innerHeight);
+    fx.w = Math.round(fx.cw * dpr);
+    fx.h = Math.round(fx.ch * dpr);
+    canvas.width = fx.w;
+    canvas.height = fx.h;
+    fx.ctx = canvas.getContext("2d");
+    if (fx.ctx) fx.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  function buildSprites() {
+    var size = 64;
+    var mk = function (rgb) {
+      var c = document.createElement("canvas");
+      c.width = size; c.height = size;
+      var g = c.getContext("2d");
+      var grad = g.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+      grad.addColorStop(0, "rgba(255,255,255,1)");
+      grad.addColorStop(0.22, "rgba(" + rgb + ",0.92)");
+      grad.addColorStop(0.55, "rgba(" + rgb + ",0.30)");
+      grad.addColorStop(1, "rgba(" + rgb + ",0)");
+      g.fillStyle = grad;
+      g.fillRect(0, 0, size, size);
+      return c;
+    };
+    var p = fx.pal || { deep: "255,106,166", gold: "255,211,154" };
+    fx.sprites = [mk(p.deep), mk("255,255,255"), mk(p.gold)];
+  }
+
+  function emitTrail(dt) {
+    if (!HF) return;
+    var pr = project(HF.x, HF.y, HF.z, HEART_WORLD_H * HF.scale);
+    if (!pr) return;
+    var hpx = clamp(pr.px, 24, window.innerHeight * 1.6);
+    var unit = fx.unit;
+
+    fx.acc += dt * FX.trailRate * (isMobile() ? 0.66 : 1) * unit / 1000;
+    var n = Math.min(10, Math.floor(fx.acc));
+    if (n <= 0) return;
+    fx.acc -= n;
+
+    for (var i = 0; i < n; i++) {
+      var q = spawn();
+      if (!q) return;
+      q.alive = true;
+      /* 采样压在心形下半部：视觉上粒子从心尖附近不断漏下来 */
+      q.x = pr.x + (Math.random() - 0.5) * hpx * 0.50;
+      q.y = pr.y + hpx * (0.06 + Math.random() * 0.28);
+      q.vx = (Math.random() - 0.5) * 76 * unit;
+      q.vy = (8 + Math.random() * 70) * unit;
+      q.age = 0;
+      q.life = rand(FX.trailLife[0], FX.trailLife[1]);
+      q.size = rand(FX.trailSize[0], FX.trailSize[1]) * unit * (0.9 + hpx / 300);
+      q.grav = FX.trailGravity * unit;
+      q.drag = FX.trailDrag;
+      q.tw = rand(0, TAU);
+      var r = Math.random();
+      q.spr = fx.sprites[r < 0.74 ? 0 : (r < 0.90 ? 1 : 2)];
+    }
+  }
+
+  function emitBurst(cx, cy, unit) {
+    var n = isMobile() ? FX.burstMob : FX.burstDesk;
+    for (var i = 0; i < n; i++) {
+      var q = spawn();
+      if (!q) break;
+      var ang = rand(0, TAU);
+      var sp = FX.burstSpeed[0] + Math.pow(Math.random(), 0.62) * (FX.burstSpeed[1] - FX.burstSpeed[0]);
+      q.alive = true;
+      q.x = cx + Math.cos(ang) * Math.random() * 12 * unit;
+      q.y = cy + Math.sin(ang) * Math.random() * 12 * unit;
+      q.vx = Math.cos(ang) * sp * unit;
+      q.vy = Math.sin(ang) * sp * unit * 0.86;
+      q.age = 0;
+      q.life = rand(FX.burstLife[0], FX.burstLife[1]);
+      q.size = rand(FX.burstSize[0], FX.burstSize[1]) * unit;
+      q.grav = FX.burstGravity * unit;
+      q.drag = FX.burstDrag;
+      q.tw = rand(0, TAU);
+      var r = Math.random();
+      q.spr = fx.sprites[r < 0.70 ? 0 : (r < 0.90 ? 1 : 2)];
+    }
+  }
+
+  function stepFx(dt) {
+    var pool = fx.pool, alive = 0, sec = dt / 1000;
+    for (var i = 0; i < pool.length; i++) {
+      var p = pool[i];
+      if (!p.alive) continue;
+      p.age += dt;
+      if (p.age >= p.life) { p.alive = false; continue; }
+      var damp = Math.exp(-p.drag * sec);
+      p.vx *= damp;
+      p.vy = p.vy * damp + p.grav * sec;
+      p.x += p.vx * sec;
+      p.y += p.vy * sec;
+      alive++;
+    }
+    fx.alive = alive;
+  }
+
+  function drawFx(dt, now) {
+    var ctx = fx.ctx;
+    if (!ctx) return;
+    var fade = 1 - Math.pow(0.74, dt / 16.667);
+    ctx.globalCompositeOperation = "destination-out";
+    ctx.fillStyle = "rgba(0,0,0," + fade.toFixed(4) + ")";
+    ctx.fillRect(0, 0, fx.cw, fx.ch);
+
+    ctx.globalCompositeOperation = "lighter";
+    var pool = fx.pool;
+    for (var i = 0; i < pool.length; i++) {
+      var p = pool[i];
+      if (!p.alive || !p.spr) continue;
+      var k = p.age / p.life;
+      var a = (1 - k) * (1 - k) * 0.95;
+      var twk = 0.72 + 0.28 * Math.sin(now * 0.006 + p.tw);
+      var s = p.size * (1 - k * 0.45);
+      if (s < 0.5) continue;
+      ctx.globalAlpha = clamp(a * twk, 0, 1);
+      ctx.drawImage(p.spr, p.x - s * 0.5, p.y - s * 0.5, s, s);
+    }
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+  }
+
+  function ensureFxLoop() {
+    if (fx.raf) return;
+    if (!fx.last) fx.last = performance.now();
+    fx.raf = requestAnimationFrame(fxFrame);
+  }
+
+  function fxFrame(now) {
+    fx.raf = 0;
+    var dt = now - fx.last;
+    if (!(dt > 0) || dt > 100) dt = 16.7;
+    fx.last = now;
+
+    if (fx.emitting) emitTrail(dt);
+    stepFx(dt);
+    drawFx(dt, now);
+
+    if (fx.alive > 0 || fx.emitting) fx.raf = requestAnimationFrame(fxFrame);
+    else if (fx.ctx) {
+      fx.ctx.globalCompositeOperation = "source-over";
+      fx.ctx.clearRect(0, 0, fx.cw, fx.ch);
+    }
+  }
+
+  /* ---------------- 5. 主题配色 ---------------- */
+  function readPalette() {
+    var th = (engine && (engine.targetTheme || engine.curTheme)) || null;
+    var o = (th && th.heartOuter) || [1.75, 0.24, 0.56];
+    var c = function (v) { return Math.round(clamp(v, 0, 1) * 255); };
+    var R = c(o[0]), G = c(o[1]), Bb = c(o[2]);
+    var rgb = R + "," + G + "," + Bb;
+    return {
+      deep: rgb,
+      glow: "rgba(" + rgb + ",0.78)",
+      glowSoft: "rgba(" + rgb + ",0.32)",
+      gold: "255,211,154"
+    };
+  }
+
+  function applyPalette() {
+    pickEngine();
+    var p = readPalette();
+    var root = document.documentElement.style;
+    root.setProperty("--hrt-deep", "rgb(" + p.deep + ")");
+    root.setProperty("--hrt-glow", p.glow);
+    root.setProperty("--hrt-glow-soft", p.glowSoft);
+    root.setProperty("--hrt-gold", "rgb(" + p.gold + ")");
+    fx.pal = p;
+    if (fx.sprites.length) buildSprites();
+  }
+
+  /* ---------------- 6. 绽放 ---------------- */
+  function bloom(tgt) {
+    if (!REDUCED) {
+      /* 3D 烟花：直接在同一个世界点引燃 heart 型爆散。
+         不走 launchFirework —— 那会先从地面 y=0.15 射一根火箭，
+         近距离看就是一根巨大的光柱窜过整个屏幕。 */
+      try {
+        if (engine && typeof engine._detonateFirework === "function") {
+          var th = engine.targetTheme || engine.curTheme;
+          engine._detonateFirework(tgt.x, tgt.y, tgt.z, "heart", [th.heartOuter, th.heartInner]);
+        }
+      } catch (e) { /* 引擎内部异常不影响主流程 */ }
+
+      try {
+        if (window.LuminaAudio && window.LuminaAudio.playFireworkBurst) {
+          window.LuminaAudio.playFireworkBurst(0);
+        }
+      } catch (e) { /* 音频未启用时静默 */ }
+
+      var pr = project(tgt.x, tgt.y, tgt.z, HEART_WORLD_H);
+      if (pr) {
+        emitBurst(pr.x, pr.y, fx.unit);
+        ensureFxLoop();
+      }
+
+      if (flash) {
+        flash.style.removeProperty("--fl-x");
+        flash.style.removeProperty("--fl-y");
+      }
+    } else {
+      /* reduced-motion：爱心没离开原位，闪光要落在它身上，不能定格在屏幕中心。 */
+      var hp = project(HOME.x, HOME.y, HOME.z, HEART_WORLD_H);
+      if (hp && flash) {
+        flash.style.setProperty("--fl-x", hp.x + "px");
+        flash.style.setProperty("--fl-y", hp.y + "px");
+      }
+    }
+    flashFx();
+  }
+
+  function flashFx() {
+    anim(flash, [
+      { transform: "scale(0.30)", opacity: 0.96 },
+      { transform: "scale(0.90)", opacity: 0.72, offset: 0.16 },
+      { transform: "scale(2.80)", opacity: 0 }
+    ], { duration: 660, easing: "cubic-bezier(.16,1,.3,1)" });
+
+    anim(ringA, [
+      { transform: "scale(0.22)", opacity: 0.90 },
+      { transform: "scale(2.30)", opacity: 0 }
+    ], { duration: 620, easing: "cubic-bezier(.16,1,.3,1)" });
+
+    anim(ringB, [
+      { transform: "scale(0.16)", opacity: 0.70 },
+      { transform: "scale(1.85)", opacity: 0 }
+    ], { duration: 820, delay: 90, easing: "cubic-bezier(.16,1,.3,1)" });
+  }
+
+  /* ---------------- 7. 主流程 ---------------- */
+  function ensureLive() {
+    if (document.body.classList.contains("heart-live")) return;
+    document.body.classList.add("heart-live");
+    if (!stage) return;
+    stage.style.transition = "none";
+    void stage.offsetWidth;
+    stage.style.transition = "";
+  }
+
+  function loop(now) {
+    rafId = 0;
+    if (state !== "playing") return;
+    try {
+      elapsed = now - t0;
+      var tgt = computeTarget();
+
+      if (REDUCED) writeFx(reducedTimeline(elapsed));
+      else writeFx(timeline(elapsed, tgt));
+
+      var bloomAt = REDUCED ? RED_BLOOM_AT : B.windUp;
+      var playEnd = REDUCED ? RED_END : B.end;
+      if (!bloomed && elapsed >= bloomAt) {
+        bloomed = true;
+        bloom(tgt);
+      }
+      if (elapsed >= playEnd) { finish(); return; }
+    } catch (e) {
+      finish();
+      return;
+    }
+    rafId = requestAnimationFrame(loop);
+  }
+
+  function reset() {
+    if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    if (handTimer) { clearTimeout(handTimer); handTimer = 0; }
+    if (HF) HF.on = false;
+    fx.emitting = false;
+    state = "idle";
+    if (btn) { btn.disabled = false; btn.removeAttribute("aria-busy"); }
+    document.body.classList.remove("heart-busy");
+    if (flash) { try { flash.getAnimations().forEach(function (a) { a.cancel(); }); } catch (e) {} }
+    if (ringA) { try { ringA.getAnimations().forEach(function (a) { a.cancel(); }); } catch (e) {} }
+    if (ringB) { try { ringB.getAnimations().forEach(function (a) { a.cancel(); }); } catch (e) {} }
+    if (state !== "playing") { /* noop */ }
+  }
+
+  /* 原生爱心要等 seqTime≥15.4 才慢慢长出来。播放结束时若它还没到位，
+     继续由 heartFx 停在原位接管，等原生 heartReveal 追上再交还 ——
+     否则爱心会"炸完就没了"，违背"原位渐显一颗同样的爱心"。 */
+  function handover() {
+    handTimer = 0;
+    if (!engine || !HF || state === "playing") return;
+    if (!engine.ignited || engine.seqTime >= 17.2) { HF.on = false; return; }
+    HF.on = true;
+    HF.x = HOME.x; HF.y = HOME.y; HF.z = HOME.z;
+    HF.scale = 1; HF.spin = 0; HF.alpha = 1;
+    HF.spread = 0; HF.ember = 1; HF.glow = 1;
+    handTimer = setTimeout(handover, 260);
+  }
+
+  function finish() {
+    fx.emitting = false;
+    reset();
+    if (engine && engine.ignited && engine.seqTime < 17.2) {
+      handTimer = setTimeout(handover, 60);
+    }
+  }
+
+  function play() {
+    if (state === "playing") return;
+    if (handTimer) { clearTimeout(handTimer); handTimer = 0; }
+    if (!pickEngine()) return;
+    ensureFx();
+    ensureLive();
+
+    /* 场景没点亮时爱心还没长出来 —— 先点火，heartFx 接管会立刻把它显示出来 */
+    if (!engine.ignited) {
+      try { engine.ignite(); } catch (e) {}
+    }
+
+    state = "playing";
+    bloomed = false;
+    needFadeIn = !engine.ignited || engine.seqTime < 15.4;
+    elapsed = 0;
+    fx.unit = clamp(Math.min(window.innerWidth, window.innerHeight) / 900, 0.72, 1.25);
+    fx.acc = 0;
+    fx.emitting = !REDUCED;
+    fx.last = 0;
+    ensureFxLoop();
+
+    if (btn) { btn.disabled = true; btn.setAttribute("aria-busy", "true"); }
+    document.body.classList.add("heart-busy");
+
+    t0 = performance.now();
+    rafId = requestAnimationFrame(loop);
+  }
+
+  /* ---------------- 8. 绑定 ---------------- */
+  function onKey(e) {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    var t = e.target;
+    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+    if (!e.key || e.key.toLowerCase() !== "b") return;
+    e.preventDefault();
+    play();
+  }
+
+  function mount() {
+    stage = document.getElementById("heart-stage");
+    flash = document.getElementById("heart-flash");
+    ringA = document.getElementById("heart-ring-a");
+    ringB = document.getElementById("heart-ring-b");
+    btn = document.getElementById("btn-heart");
+    canvas = document.getElementById("heart-fx");
+    if (!stage || !flash || !ringA || !ringB || !btn || !canvas) return false;
+
+    resizeFx();
+    makePool();
+    applyPalette();
+
+    btn.addEventListener("click", play);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("resize", function () { resizeFx(); applyPalette(); });
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", resizeFx);
+    }
+
+    var gem = document.getElementById("theme-gem");
+    if (gem && window.MutationObserver) {
+      new MutationObserver(function () { applyPalette(); })
+        .observe(gem, { attributes: true, attributeFilter: ["style"] });
+    }
+    return true;
+  }
+
+  var bootFrames = 0;
+  function boot() {
+    if (mount()) return;
+    if (++bootFrames > 600) return;
+    requestAnimationFrame(boot);
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot, { once: true });
+  } else {
+    boot();
+  }
+
+  /* ---------------- 9. 对外接口 ---------------- */
+  window.LuminaHeart = {
+    play: play,
+    isPlaying: function () { return state === "playing"; },
+    _debug: function () {
+      pickEngine();
+      var hf = HF || (engine && engine.heartFx) || null;
+      var pr = hf ? project(hf.x, hf.y, hf.z, HEART_WORLD_H * hf.scale) : null;
+      return {
+        state: state,
+        elapsed: Math.round(elapsed),
+        bloomed: bloomed,
+        reduced: REDUCED,
+        fx: hf ? {
+          on: hf.on,
+          x: +hf.x.toFixed(3), y: +hf.y.toFixed(3), z: +hf.z.toFixed(3),
+          scale: +hf.scale.toFixed(3),
+          spinDeg: Math.round(hf.spin * 180 / Math.PI),
+          alpha: +hf.alpha.toFixed(3),
+          spread: +hf.spread.toFixed(3),
+          ember: +hf.ember.toFixed(2),
+          glow: +hf.glow.toFixed(2)
+        } : null,
+        screen: pr ? { x: Math.round(pr.x), y: Math.round(pr.y), h: Math.round(pr.px) } : null,
+        particles: fx.alive,
+        d: _tgt.d ? +_tgt.d.toFixed(2) : 0
+      };
+    }
+  };
 })();
 </script>
 </body>
